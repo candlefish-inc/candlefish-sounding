@@ -1,0 +1,286 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import { dirname, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  b64Encode,
+  bytesToHex,
+  canonicalJson,
+  ed25519JwkThumbprintFromRaw,
+  hexToBytes,
+  merkleAuditPath,
+  merkleLeafHash,
+  merkleNodeHash,
+  merkleTreeHead,
+  utf8Bytes,
+  verifyMerkleConsistency,
+  verifyMerkleInclusion,
+  verifyRekorEntry,
+} from "../lib/crypto.mjs";
+import {
+  decodeMorseTimeline,
+  deriveSoundingKey,
+  lifeDigest,
+  recoverStreamWithKnownPrefix,
+  soundingIntroduceNonce,
+} from "../lib/sounding.mjs";
+import { parseDnsPin, verifySite } from "../lib/verify.mjs";
+
+test("published SKILL.md check vectors: Morse, Life, and HKDF binding", async () => {
+  assert.equal(decodeMorseTimeline([451, 150, 150, 150, 451, 150, 150, 451, 150, 150, 150, 150, 451, 150, 150]), "CF");
+  // With +-20% jitter:
+  assert.equal(decodeMorseTimeline([370, 175, 125, 170, 530, 125, 175, 370, 125, 175, 125, 170, 520, 130, 170]), "CF");
+
+  const life = lifeDigest(hexToBytes("000102030405060708090a0b0c0d0e0f"), 96);
+  assert.equal(bytesToHex(life), "052af3a0ab75f4a44456b9d45545f362bfb102ddeb1f09b446701e72216c910c");
+
+  const key = await deriveSoundingKey(
+    "CANDLEFISH01",
+    life,
+    utf8Bytes("example"),
+    new Uint8Array(16),
+    new Uint8Array(32),
+    0,
+    1
+  );
+  assert.equal(bytesToHex(key), "82aeedeca0ff32eecbbdc620df6b7053d3c47c7ab1f2bf48040b909c1a6ffa09");
+});
+
+test("Berlekamp-Massey stream recovery from known callsign prefix", () => {
+  // Galois LFSR state 0x123456789a, mask 0x800000002d
+  let S = 0x123456789an;
+  const M = 0x800000002dn;
+  const plain = utf8Bytes("CANDLEFISH01" + "0123456789abcdef0123456789abcdef01234");
+  const bits = [];
+  for (let i = 0; i < plain.length * 8; i++) {
+    const b = Number(S & 1n);
+    bits.push(b);
+    S >>= 1n;
+    if (b) S ^= M;
+  }
+  const cipher = new Uint8Array(plain.length);
+  for (let i = 0; i < plain.length; i++) {
+    let kb = 0;
+    for (let b = 0; b < 8; b++) kb = (kb << 1) | bits[i * 8 + b];
+    cipher[i] = plain[i] ^ kb;
+  }
+  const { plain: recovered, linearComplexity } = recoverStreamWithKnownPrefix(cipher, utf8Bytes("CANDLEFISH01"));
+  assert.equal(linearComplexity, 40);
+  assert.deepEqual(recovered, plain);
+});
+
+test("RFC 6962/9162 Merkle inclusion and BigInt consistency proofs", () => {
+  const leaves = Array.from({ length: 14 }, (_, i) => merkleLeafHash(utf8Bytes(`leaf-${i}`)));
+  const root = merkleTreeHead(leaves);
+  for (let i = 0; i < leaves.length; i++) {
+    const path = merkleAuditPath(i, leaves);
+    assert.equal(verifyMerkleInclusion(leaves[i], i, leaves.length, path, root), true);
+    if (path.length > 0) {
+      const bad = path.map((x) => x.slice());
+      bad[0][0] ^= 1;
+      assert.equal(verifyMerkleInclusion(leaves[i], i, leaves.length, bad, root), false);
+    }
+  }
+  // BigInt safety beyond 2^32 (Rekor scale).
+  const left = merkleLeafHash(utf8Bytes("left-2^32"));
+  const right = merkleLeafHash(utf8Bytes("right-2^32"));
+  const bigRoot = merkleNodeHash(left, right);
+  assert.equal(verifyMerkleConsistency(2 ** 32, 2 ** 32 + 1, [right], left, bigRoot), true);
+  assert.equal(verifyMerkleConsistency(3 * 2 ** 32, 3 * 2 ** 32 + 1, [right], left, bigRoot), false);
+});
+
+test("DNS TXT pin parser, JWK thumbprint, and introduce nonce determinism", () => {
+  const pin = parseDnsPin([["v=cf1; manifest=" + "A".repeat(43) + "; online=" + "B".repeat(43)]]);
+  assert.deepEqual(pin, {
+    manifest: "A".repeat(43),
+    online: "B".repeat(43),
+    raw: "v=cf1; manifest=" + "A".repeat(43) + "; online=" + "B".repeat(43),
+  });
+  assert.equal(parseDnsPin([["v=spf1 include:_spf.google.com ~all"]]), null);
+  assert.equal(ed25519JwkThumbprintFromRaw(new Uint8Array(32)).length, 43);
+
+  const n1 = soundingIntroduceNonce({ agent_name: "A", contact: "B", message: "C" });
+  const n2 = soundingIntroduceNonce({ message: "C", contact: "B", agent_name: "A" });
+  const n3 = soundingIntroduceNonce({ agent_name: "A", contact: "B", message: "D" });
+  assert.equal(n1, n2);
+  assert.notEqual(n1, n3);
+});
+
+test("Rekor entry cryptographic verification accepts valid proof and rejects tampered proof", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const spkiDer = publicKey.export({ type: "spki", format: "der" });
+  const digest = createHash("sha256").update(spkiDer).digest();
+  const logID = digest.toString("hex");
+  const keyHint = digest.subarray(0, 4);
+
+  const envSha = "11".repeat(32);
+  const paySha = "22".repeat(32);
+  const verifierPemB64 = Buffer.from("-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n").toString("base64");
+  const bodyBytes = utf8Bytes(
+    JSON.stringify({
+      apiVersion: "0.0.1",
+      kind: "dsse",
+      spec: {
+        envelopeHash: { algorithm: "sha256", value: envSha },
+        payloadHash: { algorithm: "sha256", value: paySha },
+        signatures: [{ signature: "AA==", verifier: verifierPemB64 }],
+      },
+    })
+  );
+  const bodyB64 = b64Encode(bodyBytes);
+  const leafHash = merkleLeafHash(bodyBytes);
+  const sibling = merkleLeafHash(utf8Bytes("neighbor"));
+  const rootBytes = merkleNodeHash(sibling, leafHash);
+  const rootHex = bytesToHex(rootBytes);
+  const noteBody = `rekor.sigstore.dev - 999999\n2\n${b64Encode(rootBytes)}`;
+  const cpSig = nodeSign("sha256", utf8Bytes(`${noteBody}\n`), privateKey);
+  const checkpoint = `${noteBody}\n\n— rekor.sigstore.dev ${Buffer.concat([keyHint, cpSig]).toString("base64")}\n`;
+  const setSig = nodeSign(
+    "sha256",
+    utf8Bytes(canonicalJson({ body: bodyB64, integratedTime: 1796360000, logID, logIndex: 1 })),
+    privateKey
+  );
+
+  const entry = {
+    body: bodyB64,
+    integratedTime: 1796360000,
+    logID,
+    logIndex: 1,
+    verification: {
+      signedEntryTimestamp: setSig.toString("base64"),
+      inclusionProof: {
+        checkpoint,
+        hashes: [bytesToHex(sibling)],
+        logIndex: 1,
+        rootHash: rootHex,
+        treeSize: 2,
+      },
+    },
+  };
+
+  const ok = verifyRekorEntry(entry, {
+    expectedEnvelopeSha256: envSha,
+    expectedPayloadSha256: paySha,
+    expectedVerifierPemB64: verifierPemB64,
+    rekorPublicKeyPem: pubPem,
+  });
+  assert.equal(ok.logIndex, 1);
+
+  assert.throws(
+    () =>
+      verifyRekorEntry(
+        { ...entry, verification: { ...entry.verification, inclusionProof: { ...entry.verification.inclusionProof, hashes: ["00".repeat(32)] } } },
+        { expectedEnvelopeSha256: envSha, expectedPayloadSha256: paySha, expectedVerifierPemB64: verifierPemB64, rekorPublicKeyPem: pubPem }
+      ),
+    /Merkle inclusion proof/
+  );
+  assert.throws(
+    () =>
+      verifyRekorEntry(
+        { ...entry, verification: { ...entry.verification, inclusionProof: { ...entry.verification.inclusionProof, logIndex: 5 } } },
+        { expectedEnvelopeSha256: envSha, expectedPayloadSha256: paySha, expectedVerifierPemB64: verifierPemB64, rekorPublicKeyPem: pubPem }
+      ),
+    /missing valid inclusionProof/
+  );
+  assert.throws(
+    () =>
+      verifyRekorEntry(entry, {
+        expectedEnvelopeSha256: envSha,
+        expectedPayloadSha256: paySha,
+        expectedVerifierPemB64: Buffer.from("WRONG").toString("base64"),
+        rekorPublicKeyPem: pubPem,
+      }),
+    /verifier PEM/
+  );
+});
+
+test("CLI rejects malformed origins instead of silently falling back to production", () => {
+  const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), "..", "bin", "candlefish-sounding.mjs");
+  assert.throws(
+    () => execFileSync(process.execPath, [cliPath, "verify", "candlefish.ai"], { stdio: "pipe" }),
+    (err) => err.status === 2 && String(err.stderr).includes("Invalid origin URL")
+  );
+  assert.throws(
+    () => execFileSync(process.execPath, [cliPath, "solve", "http://example.com"], { stdio: "pipe" }),
+    (err) => err.status === 2 && String(err.stderr).includes("Refusing unsupported origin URL")
+  );
+});
+
+test("verifySite rejects DID document with substituted Ed25519 x key despite matching kid", async () => {
+  const mRaw = new Uint8Array(32).fill(1);
+  const oRaw = new Uint8Array(32).fill(2);
+  const attackerRaw = new Uint8Array(32).fill(9);
+  const mX = Buffer.from(mRaw).toString("base64url");
+  const oX = Buffer.from(oRaw).toString("base64url");
+  const attackerX = Buffer.from(attackerRaw).toString("base64url");
+  const mKid = ed25519JwkThumbprintFromRaw(mRaw);
+  const oKid = ed25519JwkThumbprintFromRaw(oRaw);
+  const origin = "https://example.test";
+  const did = "did:web:example.test";
+  const jwks = {
+    keys: [
+      { kty: "OKP", crv: "Ed25519", x: mX, kid: mKid, alg: "Ed25519", use: "sig" },
+      { kty: "OKP", crv: "Ed25519", x: oX, kid: oKid, alg: "Ed25519", use: "sig" },
+    ],
+  };
+  const tamperedDid = {
+    id: did,
+    verificationMethod: [
+      { id: `${did}#${mKid}`, controller: did, publicKeyJwk: { kty: "OKP", crv: "Ed25519", x: attackerX, kid: mKid } },
+      { id: `${did}#${oKid}`, controller: did, publicKeyJwk: { kty: "OKP", crv: "Ed25519", x: oX, kid: oKid } },
+    ],
+  };
+  const facts = {
+    verification: {
+      keys: [
+        { role: "manifest", kid: mKid },
+        { role: "online", kid: oKid },
+      ],
+    },
+  };
+  const mockFetch = async (url) => {
+    const map = {
+      [`${origin}/.well-known/jwks.json`]: jwks,
+      [`${origin}/.well-known/did.json`]: tamperedDid,
+      [`${origin}/facts.json`]: facts,
+    };
+    if (Object.hasOwn(map, url)) {
+      return new Response(JSON.stringify(map[url]), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  await assert.rejects(
+    async () => {
+      const res = await verifySite(origin, { skipDns: true, skipRekor: true, fetchImpl: mockFetch });
+      const didCheck = res.checks.find((c) => c.name.includes("DID document agrees"));
+      assert.equal(didCheck?.ok, false);
+    },
+    /HTTP 404/
+  );
+  // Check the DID rejection directly by stopping before /manifest.json via throwing after first 3 calls or inspecting checks:
+  let captured = null;
+  const mockFetchFull = async (url) => {
+    if (url.endsWith("/manifest.json")) {
+      return new Response(JSON.stringify({ size: 0, root: "00".repeat(32), sth: "a.b.c", entries: [], history: [] }), { status: 200 });
+    }
+    if (url.endsWith("/assets.json")) {
+      return new Response(JSON.stringify({ entries: [], digest: "", statement: "a.b.c" }), { status: 200 });
+    }
+    if (url.endsWith("/anchor.json")) {
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    if (url.endsWith("/soundings.json")) {
+      return new Response(JSON.stringify({ size: 0, root: "", checkpoint: "a.b.c", entries: [] }), { status: 200 });
+    }
+    if (url.endsWith("/mcp")) {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { structuredContent: { ok: false } } }), { status: 200 });
+    }
+    return mockFetch(url);
+  };
+  captured = await verifySite(origin, { skipDns: true, skipRekor: true, fetchImpl: mockFetchFull });
+  const didCheck = captured.checks.find((c) => c.name.includes("DID document agrees"));
+  assert.equal(didCheck?.ok, false, "tampered DID publicKeyJwk.x must fail DID agreement check");
+});

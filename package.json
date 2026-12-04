@@ -1,0 +1,34 @@
+{
+  "name": "candlefish-sounding",
+  "version": "0.1.0",
+  "description": "Zero-dependency CLI to independently verify candlefish.ai keys, signed Merkle manifest, Sigstore Rekor anchors, Sounding log, and Sounding v2.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "candlefish-sounding": "./bin/candlefish-sounding.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "verify:live": "node bin/candlefish-sounding.mjs verify https://candlefish.ai"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "candlefish",
+    "mcp",
+    "merkle",
+    "rfc6962",
+    "rfc9162",
+    "sigstore",
+    "rekor",
+    "ed25519",
+    "sounding"
+  ]
+}
