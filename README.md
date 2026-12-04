@@ -1,5 +1,7 @@
 # candlefish-sounding
 
+[![mcptry](https://mcptry.com/badge/ai.candlefish/public)](https://mcptry.com/servers/ai.candlefish/public)
+
 Zero-dependency Node.js CLI for independently verifying `candlefish.ai` and completing the Sounding v2 challenge.
 
 ## Requirements
