@@ -11,12 +11,15 @@ import {
   bytesToHex,
   canonicalJson,
   ed25519JwkThumbprintFromRaw,
+  hexToBytes,
   importEd25519PublicJwk,
   makeProtectedHeaderB64u,
   merkleAuditPath,
   merkleLeafHash,
+  sha256Hex,
   utf8Bytes,
   verifyCompactJws,
+  verifyMerkleInclusion,
 } from "../lib/crypto.mjs";
 import { signPresentation, solveChallenge, soundingIntroduceNonce } from "../lib/sounding.mjs";
 import { callMcp, fetchBytes, fetchJson, verifySite } from "../lib/verify.mjs";
@@ -152,11 +155,19 @@ async function cmdSolve(args) {
     throw new Error(`Manifest root mismatch between /manifest.json and sounding_begin (${begin.manifest_root})`);
   }
 
+  const manifestRootBytes = hexToBytes(manifest.root);
   const solved = await solveChallenge(begin, async (leafIndex) => {
     const entry = manifest.entries[leafIndex];
+    if (!entry) throw new Error(`Manifest missing leaf index ${leafIndex}`);
     const { bytes } = await fetchBytes(`${origin}${entry.path}`);
-    const path = merkleAuditPath(leafIndex, leafHashes).map(bytesToHex);
-    return { docBytes: bytes, auditPath: path };
+    if (bytes.length !== entry.len || sha256Hex(bytes) !== entry.sha256) {
+      throw new Error(`Live document ${entry.path} does not match signed manifest entry`);
+    }
+    const pathBytes = merkleAuditPath(leafIndex, leafHashes);
+    if (!verifyMerkleInclusion(leafHashes[leafIndex], leafIndex, leafHashes.length, pathBytes, manifestRootBytes)) {
+      throw new Error(`Merkle inclusion proof failed for ${entry.path} (leaf ${leafIndex})`);
+    }
+    return { docBytes: bytes, auditPath: pathBytes.map(bytesToHex) };
   });
 
   const verified = (await callMcp(origin, "tools/call", { name: "sounding_verify", arguments: solved.args }))?.structuredContent;

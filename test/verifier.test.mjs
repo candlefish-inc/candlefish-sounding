@@ -24,6 +24,8 @@ import {
   deriveSoundingKey,
   lifeDigest,
   recoverStreamWithKnownPrefix,
+  signPresentation,
+  solveChallenge,
   soundingIntroduceNonce,
 } from "../lib/sounding.mjs";
 import { parseDnsPin, verifySite } from "../lib/verify.mjs";
@@ -283,4 +285,77 @@ test("verifySite rejects DID document with substituted Ed25519 x key despite mat
   captured = await verifySite(origin, { skipDns: true, skipRekor: true, fetchImpl: mockFetchFull });
   const didCheck = captured.checks.find((c) => c.name.includes("DID document agrees"));
   assert.equal(didCheck?.ok, false, "tampered DID publicKeyJwk.x must fail DID agreement check");
+});
+
+test("solveChallenge solves difficulty-8 challenge with both canonical challenge and legacy token fields", async () => {
+  const MORSE = {
+    A: ".-", B: "-...", C: "-.-.", D: "-..", E: ".", F: "..-.", G: "--.", H: "....",
+    I: "..", J: ".---", K: "-.-", L: ".-..", M: "--", N: "-.", O: "---", P: ".--.",
+    Q: "--.-", R: ".-.", S: "...", T: "-", U: "..-", V: "...-", W: ".--", X: "-..-",
+    Y: "-.--", Z: "--..",
+    0: "-----", 1: ".----", 2: "..---", 3: "...--", 4: "....-",
+    5: ".....", 6: "-....", 7: "--...", 8: "---..", 9: "----.",
+  };
+  const callsign = "CANDLEFISH01";
+  const keyingMs = [];
+  for (let c = 0; c < callsign.length; c++) {
+    const code = MORSE[callsign[c]];
+    for (let s = 0; s < code.length; s++) {
+      keyingMs.push(code[s] === "-" ? 450 : 150);
+      if (!(c === callsign.length - 1 && s === code.length - 1)) {
+        keyingMs.push(s === code.length - 1 ? 450 : 150);
+      }
+    }
+  }
+  const plain = new Uint8Array(49);
+  plain.set(utf8Bytes(callsign), 0);
+  plain[12] = 0; // generations = 96
+  plain.set(hexToBytes("000102030405060708090a0b0c0d0e0f"), 13);
+  plain.set(new Uint8Array([0, 0, 0, 0]), 29); // leaf 0
+  plain.set(new Uint8Array(16), 33); // zero salt
+
+  let S = 0x123456789an;
+  const M = 0x800000002dn;
+  const bits = [];
+  for (let i = 0; i < plain.length * 8; i++) {
+    const b = Number(S & 1n);
+    bits.push(b);
+    S >>= 1n;
+    if (b) S ^= M;
+  }
+  const cipher = new Uint8Array(plain.length);
+  for (let i = 0; i < plain.length; i++) {
+    let kb = 0;
+    for (let b = 0; b < 8; b++) kb = (kb << 1) | bits[i * 8 + b];
+    cipher[i] = plain[i] ^ kb;
+  }
+
+  const baseChallenge = {
+    manifest_root: "00".repeat(32),
+    manifest_size: 1,
+    difficulty: 8,
+    beacon: { unit: "ms", starts: "on", keying_ms: keyingMs },
+    stream_hex: bytesToHex(cipher),
+  };
+  const docBytes = utf8Bytes("example");
+  const fetchDoc = async (leafIndex) => {
+    assert.equal(leafIndex, 0);
+    return { docBytes, auditPath: [] };
+  };
+
+  for (const field of ["challenge", "token"]) {
+    const jws = `eyJhbGciOiJFZDI1NTE5In0.eyJ0ZXN0IjoxfQ.${"A".repeat(86)}`;
+    const solved = await solveChallenge({ ...baseChallenge, [field]: jws }, fetchDoc);
+    assert.equal(solved.args.challenge, jws);
+    assert.equal(solved.args.callsign, callsign);
+    assert.equal(solved.args.life_hex, "052af3a0ab75f4a44456b9d45545f362bfb102ddeb1f09b446701e72216c910c");
+    assert.equal(solved.args.k_hex, "82aeedeca0ff32eecbbdc620df6b7053d3c47c7ab1f2bf48040b909c1a6ffa09");
+    assert.match(solved.args.pk_hex, /^[0-9a-f]{64}$/);
+    assert.match(solved.args.ctr_hex, /^[0-9a-f]{16}$/);
+    assert.match(solved.args.sig_hex, /^[0-9a-f]{128}$/);
+    // Verify presentation signing works with the generated solver keyPair
+    const nonce = soundingIntroduceNonce({ agent_name: "Test", contact: "ops@example.com", message: "Hi" });
+    const pres = await signPresentation(solved.keyPair.privateKey, jws, "https://candlefish.ai/mcp#sounding_introduce", nonce);
+    assert.equal(pres.split(".").length, 3);
+  }
 });
