@@ -6,17 +6,31 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   b64Encode,
+  b64urlEncode,
   bytesToHex,
   canonicalJson,
+  dssePae,
   ed25519JwkThumbprintFromRaw,
   hexToBytes,
+  importEd25519PublicJwk,
+  isNativeMlDsa65Supported,
+  makePqProtectedHeaderB64u,
+  makeProtectedHeaderB64u,
+  MANIFEST_ANCHOR_PAYLOAD_TYPE,
   merkleAuditPath,
   merkleLeafHash,
   merkleNodeHash,
   merkleTreeHead,
+  pqJwkThumbprintFromRaw,
+  pqPublicBytesFromJwk,
+  pqRawToSpkiPem,
+  SIG_POLICY_V3,
   utf8Bytes,
+  verifyDssePq,
+  verifyHybridJws,
   verifyMerkleConsistency,
   verifyMerkleInclusion,
+  verifyPqCompactJws,
   verifyRekorEntry,
 } from "../lib/crypto.mjs";
 import {
@@ -28,7 +42,7 @@ import {
   solveChallenge,
   soundingIntroduceNonce,
 } from "../lib/sounding.mjs";
-import { parseDnsPin, verifySite } from "../lib/verify.mjs";
+import { parseDnsPin, parseDnsPins, verifySite } from "../lib/verify.mjs";
 
 test("published SKILL.md check vectors: Morse, Life, and HKDF binding", async () => {
   assert.equal(decodeMorseTimeline([451, 150, 150, 150, 451, 150, 150, 451, 150, 150, 150, 150, 451, 150, 150]), "CF");
@@ -358,4 +372,92 @@ test("solveChallenge solves difficulty-8 challenge with both canonical challenge
     const pres = await signPresentation(solved.keyPair.privateKey, jws, "https://candlefish.ai/mcp#sounding_introduce", nonce);
     assert.equal(pres.split(".").length, 3);
   }
+});
+
+test("DNS TXT cf2-pq and cf2-roles pin parsing and v3 introduce nonce domain separation", () => {
+  const k = (ch) => ch.repeat(43);
+  const pins = parseDnsPins([
+    [`v=cf1; manifest=${k("A")}; online=${k("B")}`],
+    [`v=cf2-pq; manifest_pq=${k("C")}; online_pq=${k("D")}; log_pq=${k("E")}; assets_pq=${k("F")}`],
+    [`v=cf2-roles; log=${k("G")}; assets=${k("H")}; challenge=${k("I")}`],
+  ]);
+  assert.equal(pins.cf1?.manifest, k("A"));
+  assert.equal(pins.cf1?.online, k("B"));
+  assert.equal(pins.cf2Pq?.manifest_pq, k("C"));
+  assert.equal(pins.cf2Pq?.online_pq, k("D"));
+  assert.equal(pins.cf2Pq?.log_pq, k("E"));
+  assert.equal(pins.cf2Pq?.assets_pq, k("F"));
+  assert.equal(pins.cf2Roles?.log, k("G"));
+  assert.equal(pins.cf2Roles?.assets, k("H"));
+  assert.equal(pins.cf2Roles?.challenge, k("I"));
+
+  const nV2 = soundingIntroduceNonce({ agent_name: "A", contact: "B", message: "C" });
+  const nV3a = soundingIntroduceNonce({ agent_name: "A", contact: "B", message: "C", challenge_nonce: "nonce-1" });
+  const nV3b = soundingIntroduceNonce({ agent_name: "A", contact: "B", message: "C", challenge_nonce: "nonce-2" });
+  assert.notEqual(nV2, nV3a);
+  assert.notEqual(nV3a, nV3b);
+});
+
+test("Zero-dependency FIPS-204 ML-DSA-65 hybrid JWS and DSSE PAE companion verification", async () => {
+  if (!isNativeMlDsa65Supported()) return;
+  const edKp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const edRaw = new Uint8Array(await crypto.subtle.exportKey("raw", edKp.publicKey));
+  const edKid = ed25519JwkThumbprintFromRaw(edRaw);
+  const edPub = await importEd25519PublicJwk({ x: b64urlEncode(edRaw) });
+
+  const pqKp = generateKeyPairSync("ml-dsa-65");
+  const pqSpki = pqKp.publicKey.export({ type: "spki", format: "der" });
+  const pqRaw = new Uint8Array(pqSpki.subarray(pqSpki.length - 1952));
+  const pqKid = pqJwkThumbprintFromRaw(pqRaw);
+  const pqJwk = { kty: "AKP", alg: "ML-DSA-65", pub: b64urlEncode(pqRaw), kid: pqKid, use: "sig" };
+  assert.deepEqual(pqPublicBytesFromJwk(pqJwk), pqRaw);
+  assert.match(pqRawToSpkiPem(pqRaw), /^-----BEGIN PUBLIC KEY-----/);
+
+  const typ = "cf-sth+jwt";
+  const claims = { v: 1, iss: "did:web:example.test", root: "ab".repeat(32), sig: { policy: SIG_POLICY_V3, kids: [edKid, pqKid] } };
+  const payloadB64 = b64urlEncode(utf8Bytes(canonicalJson(claims)));
+  const edHdr = makeProtectedHeaderB64u(typ, edKid);
+  const edSig = new Uint8Array(await crypto.subtle.sign("Ed25519", edKp.privateKey, utf8Bytes(`${edHdr}.${payloadB64}`)));
+  const classical = `${edHdr}.${payloadB64}.${b64urlEncode(edSig)}`;
+
+  const pqHdr = makePqProtectedHeaderB64u(typ, pqKid);
+  const pqSig = nodeSign(null, Buffer.from(`${pqHdr}.${payloadB64}`, "utf8"), pqKp.privateKey);
+  const pqToken = `${pqHdr}.${payloadB64}.${b64urlEncode(pqSig)}`;
+
+  assert.equal(verifyPqCompactJws(pqRaw, pqHdr, payloadB64, pqToken).verifiedMath, true);
+  const ok = await verifyHybridJws({
+    typ,
+    classical,
+    pq: pqToken,
+    edKey: edPub,
+    edKid,
+    pqPubBytes: pqRaw,
+    pqKid,
+    requirePolicy: SIG_POLICY_V3,
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.pqVerifiedMath, true);
+
+  // Tampered PQ signature rejected:
+  const badPq = pqToken.slice(0, -10) + (pqToken.at(-10) === "A" ? "B" : "A") + pqToken.slice(-9);
+  const fail = await verifyHybridJws({
+    typ,
+    classical,
+    pq: badPq,
+    edKey: edPub,
+    edKid,
+    pqPubBytes: pqRaw,
+    pqKid,
+    requirePolicy: SIG_POLICY_V3,
+  });
+  assert.equal(fail.ok, false);
+
+  // DSSE companion ML-DSA-65 PAE signature verified & tamper rejected:
+  const payloadBytes = utf8Bytes(canonicalJson({ v: 1, root: "ab".repeat(32) }));
+  const envelope = { payloadType: MANIFEST_ANCHOR_PAYLOAD_TYPE, payload: b64Encode(payloadBytes), signatures: [{ sig: "AA==" }] };
+  const pae = dssePae(MANIFEST_ANCHOR_PAYLOAD_TYPE, payloadBytes);
+  const dssePqSig = b64Encode(nodeSign(null, Buffer.from(pae), pqKp.privateKey));
+  assert.equal(verifyDssePq(pqRaw, MANIFEST_ANCHOR_PAYLOAD_TYPE, envelope, dssePqSig).verifiedMath, true);
+  const tamperedDssePq = (dssePqSig.startsWith("A") ? "B" : "A") + dssePqSig.slice(1);
+  assert.equal(verifyDssePq(pqRaw, MANIFEST_ANCHOR_PAYLOAD_TYPE, envelope, tamperedDssePq).ok, false);
 });
