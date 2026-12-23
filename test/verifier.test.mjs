@@ -1649,6 +1649,9 @@ test("a digest field is read as the dictionary it is", () => {
     `sha-256=${abc}, other=:YWJjZ:`, // five letters are no bytes
     `sha-256=${abc.slice(0, -3)}:`, // 42 letters are 31 bytes and a rest, which is another digest
     `sha-256=${abc};n="open`,
+    `sha-256=${abc},\u00a0other=?1`, // a space that is not ASCII
+    `\u00a0sha-256=${abc}`,
+    `sha-256=${abc};s="\u00e9"`,
     `sha-512=${digestField("abc", "sha512")}`,
   ]) assert.notEqual(bytesToHex(sha256OfDigestField(field) ?? []), sha256Hex("abc"), field);
   assert.notEqual(sha256OfDigestField(`sha-256=${abc};s="%";t=%"%c3%a9"`), null, "a percent sign in a string is only a letter");
