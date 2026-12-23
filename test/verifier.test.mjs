@@ -51,6 +51,7 @@ import {
 } from "../lib/sounding.mjs";
 import {
   checkPinnedSiteKeys,
+  digestFieldsAgree,
   KNOWN_SITE_KEYS,
   NO_RELEASE_DOCUMENT_NOTE,
   parseDnsPin,
@@ -63,6 +64,7 @@ import {
   NO_REKOR_ENTRY_ERROR,
   resolveDnssecPins,
   resolveSiteKeyset,
+  sha256OfDigestField,
   THIRD_SIGNATURE_UNCHECKED_NOTE,
   UNKNOWN_KEYS_ERROR,
   unknownSiteKeysNote,
@@ -1592,48 +1594,89 @@ test("a document that is not JSON, lacks a field or never ends is one failed che
   }
 });
 
-test("a gzipped document names the digest of the bytes inside, and that is the one compared", async (t) => {
-  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
-  const field = (bytes) => `sha-256=:${createHash("sha256").update(bytes).digest("base64")}:`;
-  // What fetch hands on of a gzipped answer: the bytes inside, and the headers as they were sent.
+const digestField = (bytes, alg = "sha256") => `:${createHash(alg).update(bytes).digest("base64")}:`;
+
+test("fetch undoes gzip and hands on the headers as they were sent", async () => {
   const server = createServer((req, res) => {
-    res.writeHead(200, { "Content-Encoding": "gzip" });
+    res.writeHead(200, { "Content-Encoding": "gzip", "Unencoded-Digest": `sha-256=${digestField("the bytes inside")}`, "Repr-Digest": `sha-256=${digestField(gzipSync("the bytes inside"))}` });
     res.end(gzipSync("the bytes inside"));
   });
   await new Promise((up) => server.listen(0, "127.0.0.1", up));
   try {
     const res = await fetch(`http://127.0.0.1:${server.address().port}/`);
-    assert.deepEqual([await res.text(), res.headers.get("content-encoding")], ["the bytes inside", "gzip"]);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    assert.deepEqual([Buffer.from(bytes).toString(), res.headers.get("content-encoding")], ["the bytes inside", "gzip"]);
+    assert.equal(digestFieldsAgree(res.headers, sha256(bytes)), true);
   } finally {
     await new Promise((closed) => server.close(closed));
   }
+});
 
+test("a digest field is read as the dictionary it is", () => {
+  const abc = digestField("abc");
+  for (const [field, found] of [
+    [`sha-256=${abc}`, abc],
+    [`sha-512=${digestField("abc", "sha512")}, sha-256=${abc}`, abc],
+    [`sha-256=${abc},\tsha-512=${digestField("abc", "sha512")}`, abc],
+    [`sha-256=${abc};note="a, b";q=0.5;x`, abc],
+    [`other="sha-256=${digestField("x")}", sha-256=${abc}`, abc],
+    [`sha-256=${digestField("x")}, sha-256=${abc}`, abc],
+    [`sha-256=${abc}, sha-256=${digestField("x")}`, digestField("x")],
+    ["sha-256", null],
+    ["", null],
+    [`SHA-256=${abc}`, null],
+    [`sha-256=${abc},`, null],
+    [`sha-256=${abc} sha-512=${abc}`, null],
+    [`sha-256=(${abc})`, null],
+    [`sha-512=${digestField("abc", "sha512")}`, null],
+  ]) assert.equal(sha256OfDigestField(field), found, field);
+});
+
+test("what an answer says of its bytes is compared with the bytes fetch gives", async (t) => {
+  const text = "the bytes inside";
+  const inside = `sha-256=${digestField(text)}`;
+  const onTheWire = `sha-256=${digestField(gzipSync(text))}`;
+  const cases = [
+    ["gzipped, with both", { "Content-Encoding": "gzip", "Repr-Digest": onTheWire, "Unencoded-Digest": inside }, true],
+    ["another coding, with both", { "content-encoding": "br", "REPR-DIGEST": onTheWire, "unencoded-digest": inside }, true],
+    ["two codings", { "Content-Encoding": "deflate, gzip", "Repr-Digest": onTheWire, "Unencoded-Digest": inside }, true],
+    ["plain, with both", { "Repr-Digest": inside, "Unencoded-Digest": inside }, true],
+    ["plain, with a SHA-512 beside it", { "Repr-Digest": `sha-512=${digestField(text, "sha512")}, ${inside}` }, true],
+    ["plain, with Repr-Digest alone", { "Repr-Digest": inside }, true],
+    ["plain, with Unencoded-Digest alone", { "Unencoded-Digest": inside }, true],
+    ["an empty Content-Encoding is none", { "Content-Encoding": "", "Repr-Digest": inside }, true],
+    ["identity is none", { "Content-Encoding": "identity", "Repr-Digest": inside }, true],
+    ["gzipped, and only the gzipped bytes named", { "Content-Encoding": "gzip", "Repr-Digest": onTheWire }, false],
+    ["gzipped, and Repr-Digest given for the bytes inside", { "Content-Encoding": "GZIP", "Repr-Digest": inside }, false],
+    ["gzipped, and the two exchanged", { "Content-Encoding": "gzip", "Repr-Digest": inside, "Unencoded-Digest": onTheWire }, false],
+    ["plain, and Repr-Digest is another", { "Repr-Digest": onTheWire, "Unencoded-Digest": inside }, false],
+    ["plain, and Unencoded-Digest is another", { "Repr-Digest": inside, "Unencoded-Digest": onTheWire }, false],
+    ["plain, and one of them is empty", { "Repr-Digest": inside, "Unencoded-Digest": "" }, false],
+    ["plain, and only a SHA-512", { "Repr-Digest": `sha-512=${digestField(text, "sha512")}` }, false],
+    ["neither", {}, false],
+  ];
+  for (const [said, headers, ok] of cases) assert.equal(digestFieldsAgree(new Headers(headers), sha256(utf8Bytes(text))), ok, said);
+
+  // And the site as a whole passes or fails by it.
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
   const site = await buildMockV3Site();
-  const run = (headersOf) =>
-    verifySite(site.origin, {
+  for (const [headersOf, ok] of [
+    [(doc) => ({ "Content-Encoding": "gzip", "Repr-Digest": `sha-256=${digestField(gzipSync(doc))}`, "Unencoded-Digest": `sha-256=${digestField(doc)}` }), true],
+    [(doc) => ({ "Content-Encoding": "gzip", "Repr-Digest": `sha-256=${digestField(gzipSync(doc))}` }), false],
+  ]) {
+    const res = await verifySite(site.origin, {
       skipRekor: true,
       knownSiteKeys: site.pinnedKeyset,
       fetchImpl: changed(site, {
-        "/facts.json": (text) =>
-          new Response(text, {
+        "/facts.json": (doc) =>
+          new Response(doc, {
             status: 200,
-            headers: { "Content-Type": "application/json; charset=utf-8", ETag: `W/"${createHash("sha256").update(text).digest("hex")}"`, ...headersOf(text) },
+            headers: { "Content-Type": "application/json; charset=utf-8", ETag: `W/"${createHash("sha256").update(doc).digest("hex")}"`, ...headersOf(doc) },
           }),
       }),
     });
-  for (const [said, headersOf, ok] of [
-    ["gzipped, with both", (text) => ({ "Content-Encoding": "gzip", "Repr-Digest": field(gzipSync(text)), "Unencoded-Digest": field(text) }), true],
-    ["plain, with both", (text) => ({ "Repr-Digest": field(text), "Unencoded-Digest": field(text) }), true],
-    ["plain, as before", (text) => ({ "Repr-Digest": field(text) }), true],
-    ["gzipped, and only the gzipped bytes named", (text) => ({ "Content-Encoding": "gzip", "Repr-Digest": field(gzipSync(text)) }), false],
-    ["gzipped, and the two exchanged", (text) => ({ "Content-Encoding": "gzip", "Repr-Digest": field(text), "Unencoded-Digest": field(gzipSync(text)) }), false],
-    ["plain, and the two differ", (text) => ({ "Repr-Digest": field(text), "Unencoded-Digest": field(`${text} `) }), false],
-    ["plain, and the second is empty", (text) => ({ "Repr-Digest": field(text), "Unencoded-Digest": "" }), false],
-    ["neither", () => ({}), false],
-  ]) {
-    const res = await run(headersOf);
-    assert.equal(res.checks.find((c) => c.name.startsWith("All manifest documents match")).ok, ok, said);
-    assert.equal(res.ok, ok, said);
+    assert.equal(res.checks.find((c) => c.name.startsWith("All manifest documents match")).ok, ok);
+    assert.equal(res.ok, ok);
   }
 });
 
