@@ -1623,6 +1623,7 @@ test("a digest field is read as the dictionary it is", () => {
     `sha-256=${abc}`,
     `sha-256=${abc.replace(/=+:$/, ":")}`, // without its padding
     `sha-512=${digestField("abc", "sha512")}, sha-256=${abc}`,
+    `sha-512=${digestField("abc", "sha512").replace("==:", "=:")}, sha-256=${abc}`, // with half of it
     `sha-256=${abc},\tsha-512=${digestField("abc", "sha512")}`,
     `sha-256=${abc};note="a, b";q=0.5;x`,
     `sha-256=${abc};d=@0;t=%"caf%c3%a9, or not"; n=-999999999999999;dec=123456789012.125;tok=*a/b:c;b=?1;y=:YQ==:`,
