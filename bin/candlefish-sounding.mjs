@@ -13,10 +13,11 @@ import {
   ed25519JwkThumbprintFromRaw,
   hexToBytes,
   importEd25519PublicJwk,
+  isCompactJwsShape,
   makeProtectedHeaderB64u,
   merkleAuditPath,
   merkleLeafHash,
-  pqPublicBytesFromJwk,
+  ML_DSA_65_UNAVAILABLE_REASON,
   sha256Hex,
   SIG_POLICY_V3,
   utf8Bytes,
@@ -25,7 +26,15 @@ import {
   verifyMerkleInclusion,
 } from "../lib/crypto.mjs";
 import { signPresentation, solveChallenge, soundingIntroduceNonce } from "../lib/sounding.mjs";
-import { callMcp, fetchBytes, fetchJson, verifySite } from "../lib/verify.mjs";
+import {
+  callMcp,
+  checkPinnedSiteKeys,
+  fetchBytes,
+  fetchJson,
+  resolveSiteKeyset,
+  THIRD_SIGNATURE_UNCHECKED_NOTE,
+  verifySite,
+} from "../lib/verify.mjs";
 
 const PKG = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"));
 const DEFAULT_ORIGIN = "https://candlefish.ai";
@@ -92,6 +101,9 @@ async function cmdVerify(args) {
     for (const c of result.checks) {
       console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}${c.detail ? `: ${c.detail}` : ""}`);
     }
+    for (const n of result.notes || []) {
+      console.log(`note ${n}`);
+    }
     const passed = result.checks.filter((c) => c.ok).length;
     console.log(`\n${passed}/${result.checks.length} checks passed for ${result.origin}.`);
   }
@@ -111,34 +123,41 @@ async function cmdCheckCert(args) {
     fetchJson(`${origin}/.well-known/jwks.json`),
     fetchJson(`${origin}/facts.json`),
   ]);
-  const v3 = jwks?.sig_policy?.current === SIG_POLICY_V3;
-  const expectedDid = facts?.web?.did || `did:web:${new URL(origin).hostname}`;
-  const onlineKid = (facts?.verification?.keys || []).find((k) => k.role === "online" && k.alg !== "ML-DSA-65")?.kid;
-  const onlineJwk = (jwks.keys || []).find((k) => k.kid === onlineKid);
-  if (!onlineJwk) throw new Error("Online key not found in JWKS");
+  const { v3, edByRole, pqByRole } = resolveSiteKeyset(jwks, facts);
+  const host = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
+  const pinCheck = checkPinnedSiteKeys(host, { v3, jwks, edByRole, pqByRole });
+  if (pinCheck.known && !pinCheck.ok) {
+    console.error(pinCheck.detail);
+    process.exit(1);
+  }
+  const expectedDid = facts?.web?.did || `did:web:${host}`;
+  const onlineJwk = edByRole.online;
+  if (!onlineJwk) throw new Error("Online key not found or invalid in JWKS");
   const onlineKey = await importEd25519PublicJwk(onlineJwk);
 
   let claims = null;
   let pqVerifiedMath = false;
   if (v3) {
-    const pqOnlineKid =
-      (facts?.verification?.keys || []).find((k) => (k.role === "online_pq" || (k.role === "online" && k.alg === "ML-DSA-65")))?.kid ||
-      jwks?.pq_keys?.[1]?.kid;
-    const pqOnlineJwk = (jwks.pq_keys || []).find((k) => k.kid === pqOnlineKid);
-    const pqPubBytes = pqPublicBytesFromJwk(pqOnlineJwk);
-    if (!pqPubBytes) throw new Error("Online ML-DSA-65 key not found or invalid in JWKS");
+    const onlinePq = pqByRole.online;
+    if (!onlinePq) throw new Error("Online ML-DSA-65 key not found or invalid in JWKS");
     const hyb = await verifyHybridJws({
       typ: "cf-sounding+jwt",
       classical: cert,
       pq: certPq,
       edKey: onlineKey,
       edKid: onlineJwk.kid,
-      pqPubBytes,
-      pqKid: pqOnlineJwk.kid,
+      pqPubBytes: onlinePq.pub,
+      pqKid: onlinePq.kid,
       requirePolicy: SIG_POLICY_V3,
     });
     if (!hyb.ok) {
-      console.error(`Invalid cf-sig-v3 certificate: ${hyb.error}${hyb.error === "second_signature_required" ? " (pass --pq <certificate_pq>)" : ""}`);
+      if (hyb.error === "ml_dsa_65_unavailable") {
+        console.error(`Cannot verify cf-sig-v3 certificate: ${hyb.reason || ML_DSA_65_UNAVAILABLE_REASON}`);
+      } else {
+        console.error(
+          `Invalid cf-sig-v3 certificate: ${hyb.error}${hyb.error === "second_signature_required" ? " (pass --pq <certificate_pq>)" : ""}`
+        );
+      }
       process.exit(1);
     }
     claims = hyb.claims;
@@ -174,14 +193,53 @@ async function cmdSolve(args) {
     fetchJson(`${origin}/.well-known/jwks.json`),
     fetchJson(`${origin}/facts.json`),
   ]);
-  const v3 = jwks?.sig_policy?.current === SIG_POLICY_V3;
-  const manifestKid = (facts?.verification?.keys || []).find((k) => k.role === "manifest" && k.alg !== "ML-DSA-65")?.kid;
-  const manifestJwk = (jwks.keys || []).find((k) => k.kid === manifestKid);
-  if (!manifestJwk) throw new Error("Manifest verification key missing from JWKS");
+  const { v3, edByRole, pqByRole } = resolveSiteKeyset(jwks, facts);
+  const host = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
+  const pinCheck = checkPinnedSiteKeys(host, { v3, jwks, edByRole, pqByRole });
+  if (pinCheck.known && !pinCheck.ok) {
+    console.error(pinCheck.detail);
+    process.exit(1);
+  }
+  if (!pinCheck.known && !asJson) {
+    console.log(`note ${pinCheck.note}`);
+  }
+  const manifestJwk = edByRole.manifest;
+  if (!manifestJwk) throw new Error("Manifest verification key missing or invalid in JWKS");
   const manifestKey = await importEd25519PublicJwk(manifestJwk);
-  const sth = await verifyCompactJws(manifestKey, makeProtectedHeaderB64u("cf-sth+jwt", manifestJwk.kid), manifest.sth);
+  let sth = null;
+  if (v3) {
+    const manifestPq = pqByRole.manifest;
+    if (!manifestPq) throw new Error("Manifest ML-DSA-65 key missing or invalid in JWKS");
+    const hyb = await verifyHybridJws({
+      typ: "cf-sth+jwt",
+      classical: manifest.sth,
+      pq: manifest.sth_pq,
+      edKey: manifestKey,
+      edKid: manifestJwk.kid,
+      pqPubBytes: manifestPq.pub,
+      pqKid: manifestPq.kid,
+      requirePolicy: SIG_POLICY_V3,
+    });
+    if (!hyb.ok) {
+      throw new Error(
+        hyb.error === "ml_dsa_65_unavailable"
+          ? `Cannot verify cf-sig-v3 manifest STH: ${hyb.reason || ML_DSA_65_UNAVAILABLE_REASON}`
+          : `Manifest STH signature verification failed (${hyb.error})`
+      );
+    }
+    sth = hyb.claims;
+  } else {
+    sth = await verifyCompactJws(manifestKey, makeProtectedHeaderB64u("cf-sth+jwt", manifestJwk.kid), manifest.sth);
+  }
+  const hasThirdSig = Object.hasOwn(manifest, "sth_slh") && manifest.sth_slh !== undefined;
+  if (hasThirdSig && !isCompactJwsShape(manifest.sth_slh)) {
+    throw new Error("Manifest carries a malformed sth_slh field");
+  }
   if (!sth || sth.root !== manifest.root || sth.size !== manifest.size) {
     throw new Error("Manifest STH signature verification failed");
+  }
+  if (hasThirdSig && !asJson) {
+    console.log(`note ${THIRD_SIGNATURE_UNCHECKED_NOTE}`);
   }
 
   const leafHashes = manifest.entries.map((e) => merkleLeafHash(utf8Bytes(canonicalJson(e))));
