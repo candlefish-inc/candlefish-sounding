@@ -1568,13 +1568,27 @@ test("a document that is not JSON, lacks a field or never ends is one failed che
   assert.ok(pieces < 4, `${pieces} pieces of a megabyte`);
   // A page file that goes on after its listed length is not that file.
   const longer = await run({ "/index.html": (text) => `${text}<script>1</script>` });
-  assert.equal(longer.checks.find((c) => c.name.startsWith("Page asset statement"))?.ok, false);
+  const pageFiles = longer.checks.find((c) => c.name.startsWith("Page asset statement"));
+  assert.equal(pageFiles.ok, false);
+  assert.match(pageFiles.detail, /^0\/1 assets .*\/index\.html is longer than the \d+ bytes it may have/, "and the check names it");
+  const other = await run({ "/index.html": (text) => text.replace("example", "exAmple") });
+  assert.match(other.checks.find((c) => c.name.startsWith("Page asset statement")).detail, /\. \/index\.html is not the file that is listed$/);
+  // An answer of the tools' address that is no object at all.
+  for (const [body, said] of [["null", "MCP tools/call: the answer is not a JSON object"], ['{"jsonrpc":"2.0","id":1}', "MCP tools/call: the answer has no result"]]) {
+    const res = await verifySite(site.origin, {
+      skipRekor: true,
+      knownSiteKeys: site.pinnedKeyset,
+      fetchImpl: (url, init) => (String(url).endsWith("/mcp") ? new Response(body, { status: 200 }) : site.fetchImpl(url, init)),
+    });
+    assert.deepEqual([res.ok, res.checks.at(-1).detail], [false, said]);
+  }
 });
 
 test("the fresh nonce is checked whole: issuer, purpose, site, length, MAC and lifetime", async (t) => {
   if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
   const site = await buildMockV3Site();
   const now = Math.floor(Date.now() / 1000);
+  t.mock.timers.enable({ apis: ["Date"], now: now * 1000 });
   const signed = async (claims) => {
     const input = `${makeProtectedHeaderB64u("cf-nonce+jwt", site.ed.challenge.kid)}.${b64urlEncode(utf8Bytes(canonicalJson(claims)))}`;
     return `${input}.${b64urlEncode(new Uint8Array(await crypto.subtle.sign("Ed25519", site.ed.challenge.kp.privateKey, utf8Bytes(input))))}`;
@@ -1593,9 +1607,9 @@ test("the fresh nonce is checked whole: issuer, purpose, site, length, MAC and l
     return [check.ok, check.detail];
   };
   assert.deepEqual(await run({}), [true, "purpose=descent_begin ttl=120s"]);
-  // A clock that is up to five minutes off, either way.
-  assert.deepEqual(await run({ iat: now - 400, exp: now - 280 }), [true, "purpose=descent_begin ttl=120s"]);
-  assert.deepEqual(await run({ iat: now + 280, exp: now + 400 }), [true, "purpose=descent_begin ttl=120s"]);
+  // A clock may be five minutes off, either way, and not a second more.
+  assert.deepEqual(await run({ iat: now - 420, exp: now - 300 }), [true, "purpose=descent_begin ttl=120s"]);
+  assert.deepEqual(await run({ iat: now + 300, exp: now + 420 }), [true, "purpose=descent_begin ttl=120s"]);
   for (const [claims, answer, said] of [
     [{ iss: "did:web:elsewhere.test" }, {}, "it names another issuer"],
     [{ aud: "https://elsewhere.test/mcp#descent_begin" }, {}, "it is for another purpose or another site"],
@@ -1606,8 +1620,8 @@ test("the fresh nonce is checked whole: issuer, purpose, site, length, MAC and l
     [{ exp: now + 7200 }, {}, "it has no proper lifetime"],
     [{ exp: now }, {}, "it has no proper lifetime"],
     [{ iat: now - 4000, exp: now - 3880 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
-    [{ iat: now - 440, exp: now - 320 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
-    [{ iat: now + 320, exp: now + 440 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
+    [{ iat: now - 421, exp: now - 301 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
+    [{ iat: now + 301, exp: now + 421 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
     [{}, { ok: false, error: "signing_unavailable" }, "signing_unavailable"],
     [{}, { challenge_token: "a.b.c" }, "its signature is not by the challenge key"],
   ]) assert.deepEqual(await run(claims, answer), [false, said]);
