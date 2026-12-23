@@ -1643,13 +1643,21 @@ test("a digest field is read as the dictionary it is", () => {
     `sha-256=${abc.slice(1, -1)}`,
     `sha-256=${abc};dec=1234567890123.5`, // one digit too many
     `sha-256=${abc};t=%"%C3%A9"`, // capitals where the grammar has none
+    `sha-256=${abc};t=%"%ff"`, // not UTF-8
+    `sha-256=${abc};s="not a display string: %";t=%"%c3"`,
+    `sha-256=${abc};y=:Y=Q:`, // padding in the middle
+    `sha-256=${abc}, other=:YWJjZ:`, // five letters are no bytes
+    `sha-256=${abc.slice(0, -3)}:`, // 42 letters are 31 bytes and a rest, which is another digest
     `sha-256=${abc};n="open`,
     `sha-512=${digestField("abc", "sha512")}`,
-  ]) assert.equal(sha256OfDigestField(field), null, field);
-  // A long field that is wrong at its very end is still read quickly.
-  const start = performance.now();
-  assert.equal(sha256OfDigestField(`sha-256=${abc}${';a="b"'.repeat(20_000)}!`), null);
-  assert.ok(performance.now() - start < 1000);
+  ]) assert.notEqual(bytesToHex(sha256OfDigestField(field) ?? []), sha256Hex("abc"), field);
+  assert.notEqual(sha256OfDigestField(`sha-256=${abc};s="%";t=%"%c3%a9"`), null, "a percent sign in a string is only a letter");
+  // Long fields that are wrong at their very end are still read quickly.
+  for (const long of [';a="b"'.repeat(20_000), `;a=${"b".repeat(100_000)}`, `;a="${"b".repeat(100_000)}"`, `;${"a".repeat(100_000)}`, `;a=:${"YWJj".repeat(25_000)}:`, `;a=%"${"%61".repeat(30_000)}"`, ", a=1".repeat(20_000)]) {
+    const start = performance.now();
+    assert.equal(sha256OfDigestField(`sha-256=${abc}${long}\u0001`), null);
+    assert.ok(performance.now() - start < 1000, long.slice(0, 8));
+  }
 });
 
 test("what an answer says of its bytes is compared with the bytes fetch gives", async (t) => {
