@@ -58,6 +58,7 @@ import {
   RELEASE_DOCUMENT_SINCE,
   RELEASE_MISMATCH_ERROR,
   releaseMissingError,
+  LOG_HEAD_NOT_AT_REKOR_NOTE,
   resolveDnssecPins,
   resolveSiteKeyset,
   THIRD_SIGNATURE_UNCHECKED_NOTE,
@@ -292,15 +293,11 @@ test("verifySite rejects DID document with substituted Ed25519 x key despite mat
     }
     return new Response("not found", { status: 404 });
   };
-  await assert.rejects(
-    async () => {
-      const res = await verifySite(origin, { skipDns: true, skipRekor: true, fetchImpl: mockFetch });
-      const didCheck = res.checks.find((c) => c.name.includes("DID document agrees"));
-      assert.equal(didCheck?.ok, false);
-    },
-    /HTTP 404/
-  );
-  // Check the DID rejection directly by stopping before /manifest.json via throwing after first 3 calls or inspecting checks:
+  // The site gives nothing after its keys. What was found until then is kept, and the last check says what did not come.
+  const stopped = await verifySite(origin, { skipDns: true, skipRekor: true, fetchImpl: mockFetch });
+  assert.equal(stopped.ok, false);
+  assert.equal(stopped.checks.find((c) => c.name.includes("DID document agrees"))?.ok, false);
+  assert.match(stopped.checks.at(-1).detail, /^HTTP 404 from https:\/\/example\.test\/manifest\.json/);
   let captured = null;
   const mockFetchFull = async (url) => {
     if (url.endsWith("/manifest.json")) {
@@ -422,8 +419,8 @@ test("DNS TXT cf2-pq and cf2-roles pin parsing and v3 introduce nonce domain sep
   assert.notEqual(nV3a, nV3b);
 });
 
-test("Zero-dependency FIPS-204 ML-DSA-65 hybrid JWS and DSSE PAE companion verification", async () => {
-  if (!isNativeMlDsa65Supported()) return;
+test("Zero-dependency FIPS-204 ML-DSA-65 hybrid JWS and DSSE PAE companion verification", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
   const edKp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
   const edRaw = new Uint8Array(await crypto.subtle.exportKey("raw", edKp.publicKey));
   const edKid = ed25519JwkThumbprintFromRaw(edRaw);
@@ -1055,8 +1052,17 @@ test("parseDohTxtData and parseDnsPins handle quoting, split TXT strings, v=cf3-
   assert.deepEqual(bad.malformed, ["v=cf3-slh"]);
 });
 
-test("verifySite fails closed without ML-DSA-65 support and explains why", async () => {
-  if (!isNativeMlDsa65Supported()) return;
+test("a second signature never passes on its shape alone, on any Node.js", () => {
+  const pub = new Uint8Array(1952);
+  const header = makePqProtectedHeaderB64u("cf-sth+jwt", pqJwkThumbprintFromRaw(pub));
+  const payload = b64urlEncode(utf8Bytes("{}"));
+  const res = verifyPqCompactJws(pub, header, payload, `${header}.${payload}.${b64urlEncode(new Uint8Array(3309))}`);
+  assert.deepEqual([res.ok, res.verifiedMath], [false, false]);
+  if (!isNativeMlDsa65Supported()) assert.equal(res.error, "ml_dsa_65_unavailable");
+});
+
+test("verifySite fails closed without ML-DSA-65 support and explains why", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
   const site = await buildMockV3Site();
 
   // Positive control with native ML-DSA-65:
@@ -1093,8 +1099,8 @@ test("verifySite fails closed without ML-DSA-65 support and explains why", async
   );
 });
 
-test("verifySite checks DNSSEC AD=true across two resolvers and reports unsigned, unreachable, or disagreeing answers", async () => {
-  if (!isNativeMlDsa65Supported()) return;
+test("verifySite checks DNSSEC AD=true across two resolvers and reports unsigned, unreachable, or disagreeing answers", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
 
   // Split TXT strings + AD=true on both Cloudflare and Google pass:
   const okSite = await buildMockV3Site({
@@ -1184,8 +1190,8 @@ test("verifySite checks DNSSEC AD=true across two resolvers and reports unsigned
   assert.match(oneResolver.reason, /fewer than two/i);
 });
 
-test("verifySite and CLI pass a manifest carrying a third signature (sth_slh) with a plain unchecked note, and reject stripped or malformed sth_slh", async () => {
-  if (!isNativeMlDsa65Supported()) return;
+test("verifySite and CLI pass a manifest carrying a third signature (sth_slh) with a plain unchecked note, and reject stripped or malformed sth_slh", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
 
   // Full three-signature release shape: sth_slh, third key in payload beside sig, slh_keys in JWKS, SLH key in facts, and v=cf3-slh in DNS.
   const threeSigFull = await buildMockV3Site({
@@ -1293,8 +1299,8 @@ test("verifySite and CLI pass a manifest carrying a third signature (sth_slh) wi
   }
 });
 
-test("verifySite and CLI bind /assets.json to offline-signed /release.json when listed, and note its absence otherwise", async () => {
-  if (!isNativeMlDsa65Supported()) return;
+test("verifySite and CLI bind /assets.json to offline-signed /release.json when listed, and note its absence otherwise", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
 
   // 1. Matching /release.json listed in /manifest.json passes with zero release notes.
   const goodSite = await buildMockV3Site({ includeRelease: true });
@@ -1492,8 +1498,129 @@ test("verifySite and CLI bind /assets.json to offline-signed /release.json when 
   }
 });
 
-test("built-in 9 key IDs for candlefish.ai reject live key swaps (even with matching DNS) and note unknown hosts", async () => {
-  if (!isNativeMlDsa65Supported()) return;
+/** The stand-in site with some answers changed: { "/path": (body, times asked) => body, or a Response }, and tools by name. */
+function changed(site, paths = {}, tools = {}) {
+  const asked = {};
+  return async (url, init) => {
+    const res = await site.fetchImpl(url, init);
+    const path = String(url).startsWith(site.origin) ? String(url).slice(site.origin.length) : String(url);
+    if (path === "/mcp") {
+      const name = JSON.parse(init.body).params.name;
+      if (!tools[name]) return res;
+      const answer = await res.json();
+      asked[name] = (asked[name] || 0) + 1;
+      answer.result.structuredContent = await tools[name](answer.result.structuredContent, asked[name]);
+      return new Response(JSON.stringify(answer), { status: 200 });
+    }
+    if (!paths[path]) return res;
+    const text = await res.text();
+    const next = await paths[path](text);
+    return next instanceof Response ? next : new Response(typeof next === "string" ? next : JSON.stringify(next), { status: 200, headers: res.headers });
+  };
+}
+
+test("a document that is not JSON, lacks a field or never ends is one failed check that names it", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+  const site = await buildMockV3Site();
+  const run = (paths) => verifySite(site.origin, { skipRekor: true, fetchImpl: changed(site, paths), knownSiteKeys: site.pinnedKeyset });
+  const edit = (change) => (text) => { const doc = JSON.parse(text); change(doc); return doc; };
+  assert.equal((await run({})).ok, true);
+  for (const [path, change, said] of [
+    ["/.well-known/jwks.json", () => "[]", "/.well-known/jwks.json is not a JSON object"],
+    ["/.well-known/did.json", () => "<!doctype html>", `${site.origin}/.well-known/did.json is not JSON`],
+    ["/manifest.json", edit((d) => { delete d.entries; }), '/manifest.json: "entries" is missing or malformed'],
+    ["/manifest.json", edit((d) => { d.entries[0] = null; }), '/manifest.json: "entries" is missing or malformed'],
+    ["/manifest.json", edit((d) => { d.entries[0].path = "//elsewhere.test/a"; }), '/manifest.json: "entries" is missing or malformed'],
+    ["/manifest.json", edit((d) => { d.root = 7; }), '/manifest.json: "root" is missing or malformed'],
+    ["/assets.json", edit((d) => { d.digest = "zz"; }), '/assets.json: "digest" is missing or malformed'],
+    ["/assets.json", edit((d) => { d.entries[0].len = -1; }), '/assets.json: "entries" is missing or malformed'],
+    ["/anchor.json", () => "{}", '/anchor.json: "manifest_anchor.envelope.payload" is missing or malformed'],
+    ["/soundings.json", edit((d) => { d.size = "2"; }), '/soundings.json: "size" is missing or malformed'],
+    ["/cryptography.json", edit((d) => { d.algorithms = null; }), '/cryptography.json: "algorithms" is missing or malformed'],
+  ]) {
+    const res = await run({ [path]: change });
+    assert.equal(res.ok, false, path);
+    assert.equal(res.checks.at(-1).ok, false, path);
+    assert.equal(res.checks.at(-1).detail, said);
+  }
+  // An answer without an end is given up on early, not read into memory.
+  let pieces = 0;
+  const endless = () => new Response(new ReadableStream({ pull(c) { pieces++; c.enqueue(new Uint8Array(1 << 20).fill(32)); } }), { status: 200 });
+  const res = await run({ "/soundings.json": endless });
+  assert.match(res.checks.at(-1).detail, /\/soundings\.json is longer than the \d+ bytes it may have/);
+  assert.ok(pieces < 24, `${pieces} pieces of a megabyte`);
+  // A page file that goes on after its listed length is not that file.
+  const longer = await run({ "/index.html": (text) => `${text}<script>1</script>` });
+  assert.equal(longer.checks.find((c) => c.name.startsWith("Page asset statement"))?.ok, false);
+});
+
+test("the fresh nonce is checked whole: issuer, purpose, site, length, MAC and lifetime", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+  const site = await buildMockV3Site();
+  const now = Math.floor(Date.now() / 1000);
+  const signed = async (claims) => {
+    const input = `${makeProtectedHeaderB64u("cf-nonce+jwt", site.ed.challenge.kid)}.${b64urlEncode(utf8Bytes(canonicalJson(claims)))}`;
+    return `${input}.${b64urlEncode(new Uint8Array(await crypto.subtle.sign("Ed25519", site.ed.challenge.kp.privateKey, utf8Bytes(input))))}`;
+  };
+  const run = async (claims, answer = {}) => {
+    const n = b64urlEncode(new Uint8Array(16).fill(3));
+    const all = { v: 1, iss: `did:web:${site.host}`, aud: `${site.origin}/mcp#descent_begin`, iat: now, exp: now + 120, n, mac: b64urlEncode(new Uint8Array(32)), ...claims };
+    const token = await signed(all);
+    const res = await verifySite(site.origin, {
+      skipRekor: true,
+      knownSiteKeys: site.pinnedKeyset,
+      fetchImpl: changed(site, {}, { presentation_challenge: (a) => ({ ...a, nonce: all.n, challenge_token: token, ...answer }) }),
+    });
+    const check = res.checks.find((c) => c.name.startsWith("presentation_challenge"));
+    assert.equal(res.ok, check.ok, "nothing else is touched");
+    return [check.ok, check.detail];
+  };
+  assert.deepEqual(await run({}), [true, "purpose=descent_begin ttl=120s"]);
+  for (const [claims, answer, said] of [
+    [{ iss: "did:web:elsewhere.test" }, {}, "it names another issuer"],
+    [{ aud: "https://elsewhere.test/mcp#descent_begin" }, {}, "it is for another purpose or another site"],
+    [{}, { purpose: "sounding_introduce" }, "it is for another purpose or another site"],
+    [{ n: b64urlEncode(new Uint8Array(15)) }, {}, "its nonce is not 16 bytes, or not the one it came with"],
+    [{}, { nonce: b64urlEncode(new Uint8Array(16)) }, "its nonce is not 16 bytes, or not the one it came with"],
+    [{ mac: b64urlEncode(new Uint8Array(31)) }, {}, "its MAC is not 32 bytes"],
+    [{ exp: now + 7200 }, {}, "it has no proper lifetime"],
+    [{ exp: now }, {}, "it has no proper lifetime"],
+    [{ iat: now - 4000, exp: now - 3880 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
+    [{}, { ok: false, error: "signing_unavailable" }, "signing_unavailable"],
+    [{}, { challenge_token: "a.b.c" }, "its signature is not by the challenge key"],
+  ]) assert.deepEqual(await run(claims, answer), [false, said]);
+});
+
+test("the log's head that proofs are asked of has to be the one that is signed, and a log that grows meanwhile is asked again", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+  const site = await buildMockV3Site();
+  const run = async (tools) => {
+    const res = await verifySite(site.origin, { skipRekor: true, fetchImpl: changed(site, {}, tools), knownSiteKeys: site.pinnedKeyset });
+    return res.checks.find((c) => c.name.startsWith("Public Sounding log")).ok;
+  };
+  assert.equal(await run({ soundings_head: (head) => ({ ...head, root: "ab".repeat(32) }) }), false, "another head of the same size");
+  assert.equal(await run({ soundings_head: (head, times) => ({ ...head, size: times === 1 ? head.size + 1 : head.size }) }), true, "it had grown once");
+  assert.equal(await run({ soundings_head: (head) => ({ ...head, size: head.size + 1 }) }), false, "it never agrees with what is signed");
+  assert.equal(await run({ soundings_proof: (proof) => ({ ...proof, index: 0 }) }), false, "a proof of another entry");
+});
+
+test("Rekor is asked for both anchors: the manifest's has to be there, and a log head that is not there yet is a note", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+  const site = await buildMockV3Site();
+  const hashes = [];
+  const fetchImpl = async (url, init) => {
+    if (!String(url).startsWith("https://rekor.sigstore.dev/")) return site.fetchImpl(url, init);
+    hashes.push(JSON.parse(init.body).hash);
+    return new Response("[]", { status: 200 });
+  };
+  const res = await verifySite(site.origin, { fetchImpl, knownSiteKeys: site.pinnedKeyset });
+  assert.equal(new Set(hashes).size, 2);
+  assert.deepEqual(res.checks.filter((c) => !c.ok).map((c) => c.detail), ["no Rekor entry found for manifest envelope hash"]);
+  assert.deepEqual(res.notes, [LOG_HEAD_NOT_AT_REKOR_NOTE]);
+});
+
+test("built-in 9 key IDs for candlefish.ai reject live key swaps (even with matching DNS) and note unknown hosts", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
 
   // 1. Sanity-check the 9 built-in key IDs carried for candlefish.ai.
   const cf = KNOWN_SITE_KEYS["candlefish.ai"];
@@ -1616,8 +1743,8 @@ test("built-in 9 key IDs for candlefish.ai reject live key swaps (even with matc
   );
 });
 
-test("CLI check-cert verifies valid cf-sig-v3 certificate pair and rejects missing --pq", async () => {
-  if (!isNativeMlDsa65Supported()) return;
+test("CLI check-cert verifies valid cf-sig-v3 certificate pair and rejects missing --pq", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
   const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), "..", "bin", "candlefish-sounding.mjs");
   const server = createServer();
   await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
