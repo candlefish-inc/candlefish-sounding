@@ -59,6 +59,7 @@ import {
   RELEASE_MISMATCH_ERROR,
   releaseMissingError,
   LOG_HEAD_NOT_AT_REKOR_NOTE,
+  NO_REKOR_ENTRY_ERROR,
   resolveDnssecPins,
   resolveSiteKeyset,
   THIRD_SIGNATURE_UNCHECKED_NOTE,
@@ -517,6 +518,8 @@ async function buildMockV3Site({
   includeRelease = true,
   releaseOverrides = {},
   dnsOverrides = {},
+  earlierHeads = [],
+  headTime = (now) => now,
 } = {}) {
   const host = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
   const did = `did:web:${host}`;
@@ -688,7 +691,7 @@ async function buildMockV3Site({
     iss: did,
     root: manifestRoot,
     size: manifestEntries.length,
-    iat: now,
+    iat: headTime(now),
     sig: { policy: SIG_POLICY_V3, kids: [ed.manifest.kid, pq.manifest.kid] },
     ...(includeThirdKeyInPayload ? { slh: { alg: "SLH-DSA-SHA2-192s", kid: slhKid } } : {}),
   };
@@ -702,7 +705,11 @@ async function buildMockV3Site({
     size: manifestEntries.length,
     root: manifestRoot,
     entries: manifestEntries,
-    history: [],
+    history: await Promise.all(
+      earlierHeads.map(async (claims) =>
+        (await signHybrid("cf-sth+jwt", ed.manifest, pq.manifest, { v: 1, iss: did, root: "00".repeat(32), size: 1, ...claims(now) })).classical
+      )
+    ),
     sth: sthSigned.classical,
     sth_pq: sthSigned.pqToken,
     ...(includeThirdSignature ? { sth_slh: thirdSignatureValue !== undefined ? thirdSignatureValue : defaultSthSlh } : {}),
@@ -1584,6 +1591,32 @@ test("a document that is not JSON, lacks a field or never ends is one failed che
   }
 });
 
+test("every earlier head says when it was signed, and none is out of order", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+  const at = (iat) => (now) => ({ iat: typeof iat === "number" ? now + iat : iat });
+  const run = async (earlierHeads, more = {}) => {
+    const site = await buildMockV3Site({ earlierHeads, ...more });
+    const res = await verifySite(site.origin, { skipRekor: true, fetchImpl: site.fetchImpl, knownSiteKeys: site.pinnedKeyset });
+    return res.checks.find((c) => c.name === "Manifest STH history chain");
+  };
+  for (const [heads, ok, said] of [
+    [[at(-20), at(-10), at(-10)], true, "3 prior heads"],
+    [[at(-10), at(-20)], false, "earlier head 2 is out of order"],
+    [[at(-10), at(5)], false, "earlier head 2 is out of order"],
+    [[at(-10), at(undefined)], false, "earlier head 2 has no proper time of signing"],
+    [[at(null)], false, "earlier head 1 has no proper time of signing"],
+    [[at("1798000000")], false, "earlier head 1 has no proper time of signing"],
+    [[(now) => ({ iat: now - 10, iss: "did:web:elsewhere.test" })], false, "earlier head 1 is another site's"],
+  ]) {
+    const { ok: got, detail } = await run(heads);
+    assert.deepEqual([got, detail], [ok, said]);
+  }
+  for (const time of [undefined, null, "1798000000", -1]) {
+    const { ok, detail } = await run([], { headTime: () => time });
+    assert.deepEqual([ok, detail], [false, "the present head has no proper time of signing"]);
+  }
+});
+
 test("the fresh nonce is checked whole: issuer, purpose, site, length, MAC and lifetime", async (t) => {
   if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
   const site = await buildMockV3Site();
@@ -1656,7 +1689,7 @@ test("Rekor is asked for both anchors: the manifest's has to be there, and a log
   };
   const res = await verifySite(site.origin, { fetchImpl, knownSiteKeys: site.pinnedKeyset });
   assert.equal(new Set(hashes).size, 2);
-  assert.deepEqual(res.checks.filter((c) => !c.ok).map((c) => c.detail), ["no Rekor entry found for manifest envelope hash"]);
+  assert.deepEqual(res.checks.filter((c) => !c.ok).map((c) => c.detail), [NO_REKOR_ENTRY_ERROR]);
   assert.deepEqual(res.notes, [LOG_HEAD_NOT_AT_REKOR_NOTE]);
 
   // With an entry for each, both are checked to the end. An entry that is not of the envelope fails, and so does an answer of another form.
