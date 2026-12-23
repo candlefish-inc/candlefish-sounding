@@ -1598,7 +1598,10 @@ const digestField = (bytes, alg = "sha256") => `:${createHash(alg).update(bytes)
 
 test("fetch undoes gzip and hands on the headers as they were sent", async () => {
   const server = createServer((req, res) => {
-    res.writeHead(200, { "Content-Encoding": "gzip", "Unencoded-Digest": `sha-256=${digestField("the bytes inside")}`, "Repr-Digest": `sha-256=${digestField(gzipSync("the bytes inside"))}` });
+    res.setHeader("Content-Encoding", "gzip");
+    res.setHeader("Repr-Digest", `sha-256=${digestField(gzipSync("the bytes inside"))}`);
+    // Two lines of one field: fetch joins them.
+    res.setHeader("Unencoded-Digest", [`sha-512=${digestField("the bytes inside", "sha512")}`, `sha-256=${digestField("the bytes inside")}`]);
     res.end(gzipSync("the bytes inside"));
   });
   await new Promise((up) => server.listen(0, "127.0.0.1", up));
@@ -1606,6 +1609,7 @@ test("fetch undoes gzip and hands on the headers as they were sent", async () =>
     const res = await fetch(`http://127.0.0.1:${server.address().port}/`);
     const bytes = new Uint8Array(await res.arrayBuffer());
     assert.deepEqual([Buffer.from(bytes).toString(), res.headers.get("content-encoding")], ["the bytes inside", "gzip"]);
+    assert.match(res.headers.get("unencoded-digest"), /^sha-512=.*, *sha-256=/);
     assert.equal(digestFieldsAgree(res.headers, sha256(bytes)), true);
   } finally {
     await new Promise((closed) => server.close(closed));
@@ -1614,22 +1618,38 @@ test("fetch undoes gzip and hands on the headers as they were sent", async () =>
 
 test("a digest field is read as the dictionary it is", () => {
   const abc = digestField("abc");
-  for (const [field, found] of [
-    [`sha-256=${abc}`, abc],
-    [`sha-512=${digestField("abc", "sha512")}, sha-256=${abc}`, abc],
-    [`sha-256=${abc},\tsha-512=${digestField("abc", "sha512")}`, abc],
-    [`sha-256=${abc};note="a, b";q=0.5;x`, abc],
-    [`other="sha-256=${digestField("x")}", sha-256=${abc}`, abc],
-    [`sha-256=${digestField("x")}, sha-256=${abc}`, abc],
-    [`sha-256=${abc}, sha-256=${digestField("x")}`, digestField("x")],
-    ["sha-256", null],
-    ["", null],
-    [`SHA-256=${abc}`, null],
-    [`sha-256=${abc},`, null],
-    [`sha-256=${abc} sha-512=${abc}`, null],
-    [`sha-256=(${abc})`, null],
-    [`sha-512=${digestField("abc", "sha512")}`, null],
-  ]) assert.equal(sha256OfDigestField(field), found, field);
+  const x = digestField("x");
+  const right = [
+    `sha-256=${abc}`,
+    `sha-256=${abc.replace(/=+:$/, ":")}`, // without its padding
+    `sha-512=${digestField("abc", "sha512")}, sha-256=${abc}`,
+    `sha-256=${abc},\tsha-512=${digestField("abc", "sha512")}`,
+    `sha-256=${abc};note="a, b";q=0.5;x`,
+    `sha-256=${abc};d=@0;t=%"caf%c3%a9, or not"; n=-999999999999999;dec=123456789012.125;tok=*a/b:c;b=?1;y=:YQ==:`,
+    `other="sha-256=${x}", sha-256=${abc}`,
+    `sha-256=${x}, sha-256=${abc}`,
+  ];
+  for (const field of right) assert.equal(bytesToHex(sha256OfDigestField(field) ?? []), sha256Hex("abc"), field);
+  assert.equal(bytesToHex(sha256OfDigestField(`sha-256=${abc}, sha-256=${x}`)), sha256Hex("x"), "of two with one name, the last");
+  for (const field of [
+    "",
+    "sha-256",
+    `SHA-256=${abc}`,
+    `sha-256=${abc},`,
+    `,sha-256=${abc}`,
+    `sha-256=${abc} sha-512=${abc}`,
+    `sha-256=(${abc})`,
+    `sha-256="${abc}"`,
+    `sha-256=${abc.slice(1, -1)}`,
+    `sha-256=${abc};dec=1234567890123.5`, // one digit too many
+    `sha-256=${abc};t=%"%C3%A9"`, // capitals where the grammar has none
+    `sha-256=${abc};n="open`,
+    `sha-512=${digestField("abc", "sha512")}`,
+  ]) assert.equal(sha256OfDigestField(field), null, field);
+  // A long field that is wrong at its very end is still read quickly.
+  const start = performance.now();
+  assert.equal(sha256OfDigestField(`sha-256=${abc}${';a="b"'.repeat(20_000)}!`), null);
+  assert.ok(performance.now() - start < 1000);
 });
 
 test("what an answer says of its bytes is compared with the bytes fetch gives", async (t) => {
