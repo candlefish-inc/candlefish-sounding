@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign as nodeSign } from "node:crypto";
 import { createServer } from "node:http";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
@@ -149,58 +149,53 @@ test("DNS TXT pin parser, JWK thumbprint, and introduce nonce determinism", () =
   assert.notEqual(n1, n3);
 });
 
-test("Rekor entry cryptographic verification accepts valid proof and rejects tampered proof", () => {
+/** A log like Rekor's with a key of its own: its public key, and the entry it would have for an envelope. */
+function standInRekor() {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-  const spkiDer = publicKey.export({ type: "spki", format: "der" });
-  const digest = createHash("sha256").update(spkiDer).digest();
+  const digest = createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest();
   const logID = digest.toString("hex");
-  const keyHint = digest.subarray(0, 4);
+  const entryFor = (envelopeSha256, payloadSha256, verifierPemB64) => {
+    const bodyBytes = utf8Bytes(
+      JSON.stringify({
+        apiVersion: "0.0.1",
+        kind: "dsse",
+        spec: {
+          envelopeHash: { algorithm: "sha256", value: envelopeSha256 },
+          payloadHash: { algorithm: "sha256", value: payloadSha256 },
+          signatures: [{ signature: "AA==", verifier: verifierPemB64 }],
+        },
+      })
+    );
+    const body = b64Encode(bodyBytes);
+    const sibling = merkleLeafHash(utf8Bytes("neighbor"));
+    const root = merkleNodeHash(sibling, merkleLeafHash(bodyBytes));
+    const noteBody = `rekor.sigstore.dev - 999999\n2\n${b64Encode(root)}`;
+    const noteSig = nodeSign("sha256", utf8Bytes(`${noteBody}\n`), privateKey);
+    const own = { body, integratedTime: 1796360000, logID, logIndex: 1 };
+    return {
+      ...own,
+      verification: {
+        signedEntryTimestamp: nodeSign("sha256", utf8Bytes(canonicalJson(own)), privateKey).toString("base64"),
+        inclusionProof: {
+          checkpoint: `${noteBody}\n\n— rekor.sigstore.dev ${Buffer.concat([digest.subarray(0, 4), noteSig]).toString("base64")}\n`,
+          hashes: [bytesToHex(sibling)],
+          logIndex: 1,
+          rootHash: bytesToHex(root),
+          treeSize: 2,
+        },
+      },
+    };
+  };
+  return { pem: publicKey.export({ type: "spki", format: "pem" }).toString(), entryFor };
+}
 
+test("Rekor entry cryptographic verification accepts valid proof and rejects tampered proof", () => {
+  const rekor = standInRekor();
+  const pubPem = rekor.pem;
   const envSha = "11".repeat(32);
   const paySha = "22".repeat(32);
   const verifierPemB64 = Buffer.from("-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n").toString("base64");
-  const bodyBytes = utf8Bytes(
-    JSON.stringify({
-      apiVersion: "0.0.1",
-      kind: "dsse",
-      spec: {
-        envelopeHash: { algorithm: "sha256", value: envSha },
-        payloadHash: { algorithm: "sha256", value: paySha },
-        signatures: [{ signature: "AA==", verifier: verifierPemB64 }],
-      },
-    })
-  );
-  const bodyB64 = b64Encode(bodyBytes);
-  const leafHash = merkleLeafHash(bodyBytes);
-  const sibling = merkleLeafHash(utf8Bytes("neighbor"));
-  const rootBytes = merkleNodeHash(sibling, leafHash);
-  const rootHex = bytesToHex(rootBytes);
-  const noteBody = `rekor.sigstore.dev - 999999\n2\n${b64Encode(rootBytes)}`;
-  const cpSig = nodeSign("sha256", utf8Bytes(`${noteBody}\n`), privateKey);
-  const checkpoint = `${noteBody}\n\n— rekor.sigstore.dev ${Buffer.concat([keyHint, cpSig]).toString("base64")}\n`;
-  const setSig = nodeSign(
-    "sha256",
-    utf8Bytes(canonicalJson({ body: bodyB64, integratedTime: 1796360000, logID, logIndex: 1 })),
-    privateKey
-  );
-
-  const entry = {
-    body: bodyB64,
-    integratedTime: 1796360000,
-    logID,
-    logIndex: 1,
-    verification: {
-      signedEntryTimestamp: setSig.toString("base64"),
-      inclusionProof: {
-        checkpoint,
-        hashes: [bytesToHex(sibling)],
-        logIndex: 1,
-        rootHash: rootHex,
-        treeSize: 2,
-      },
-    },
-  };
+  const entry = rekor.entryFor(envSha, paySha, verifierPemB64);
 
   const ok = verifyRekorEntry(entry, {
     expectedEnvelopeSha256: envSha,
@@ -536,9 +531,12 @@ async function buildMockV3Site({
     return { kp, raw, x, kid, jwk };
   }
 
+  // On a Node without ML-DSA-65 the second keys and signatures only have the right length: there, nothing may pass on them.
+  const native = isNativeMlDsa65Supported();
+  const pqSign = (bytes, key) => (native ? nodeSign(null, Buffer.from(bytes), key) : randomBytes(3309));
   function makePqRole() {
-    const kp = generateKeyPairSync("ml-dsa-65");
-    const spki = kp.publicKey.export({ type: "spki", format: "der" });
+    const kp = native ? generateKeyPairSync("ml-dsa-65") : {};
+    const spki = native ? kp.publicKey.export({ type: "spki", format: "der" }) : randomBytes(1952);
     const raw = new Uint8Array(spki.subarray(spki.length - 1952));
     const pub = b64urlEncode(raw);
     const kid = pqJwkThumbprintFromRaw(raw);
@@ -571,7 +569,7 @@ async function buildMockV3Site({
     const edSig = new Uint8Array(await crypto.subtle.sign("Ed25519", edRole.kp.privateKey, utf8Bytes(`${edHdr}.${payloadB64}`)));
     const classical = `${edHdr}.${payloadB64}.${b64urlEncode(edSig)}`;
     const pqHdr = makePqProtectedHeaderB64u(typ, pqRole.kid);
-    const pqSig = nodeSign(null, Buffer.from(`${pqHdr}.${payloadB64}`, "utf8"), pqRole.kp.privateKey);
+    const pqSig = pqSign(utf8Bytes(`${pqHdr}.${payloadB64}`), pqRole.kp.privateKey);
     const pqToken = `${pqHdr}.${payloadB64}.${b64urlEncode(pqSig)}`;
     return { classical, pqToken, payloadB64 };
   }
@@ -585,7 +583,7 @@ async function buildMockV3Site({
       payload: b64Encode(payloadBytes),
       signatures: [{ keyid: edRole.kid, sig: b64Encode(edSig) }],
     };
-    const pqSig = b64Encode(nodeSign(null, Buffer.from(pae), pqRole.kp.privateKey));
+    const pqSig = b64Encode(pqSign(pae, pqRole.kp.privateKey));
     return {
       envelope,
       envelope_sha256: sha256Hex(utf8Bytes(canonicalJson(envelope))),
@@ -732,21 +730,20 @@ async function buildMockV3Site({
   const logLeafHashes = logEntries.map((e) => merkleLeafHash(utf8Bytes(canonicalJson(e))));
   const logFirstRoot = bytesToHex(merkleTreeHead(logLeafHashes.slice(0, 1)));
   const logRoot = bytesToHex(merkleTreeHead(logLeafHashes));
-  const logSigned = await signHybrid("cf-log+jwt", ed.log, pq.log, {
-    v: 1,
-    iss: did,
-    size: logEntries.length,
-    root: logRoot,
-    iat: now,
-    sig: { policy: SIG_POLICY_V3, kids: [ed.log.kid, pq.log.kid] },
-  });
-  const soundings = {
-    size: logEntries.length,
-    root: logRoot,
-    checkpoint: logSigned.classical,
-    checkpoint_pq: logSigned.pqToken,
-    entries: logEntries,
+  /** The log as it was when it had `size` entries, signed. */
+  const logAt = async (size) => {
+    const root = bytesToHex(merkleTreeHead(logLeafHashes.slice(0, size)));
+    const signed = await signHybrid("cf-log+jwt", ed.log, pq.log, {
+      v: 1,
+      iss: did,
+      size,
+      root,
+      iat: now,
+      sig: { policy: SIG_POLICY_V3, kids: [ed.log.kid, pq.log.kid] },
+    });
+    return { size, root, checkpoint: signed.classical, checkpoint_pq: signed.pqToken, entries: logEntries.slice(0, size) };
   };
+  const soundings = await logAt(logEntries.length);
 
   const anchor = {
     manifest_anchor: await signDsse(MANIFEST_ANCHOR_PAYLOAD_TYPE, ed.manifest, pq.manifest, {
@@ -1016,7 +1013,7 @@ async function buildMockV3Site({
     },
   };
 
-  return { origin, host, ed, pq, slhKid, jwks, facts, manifest, assets, pinnedKeyset, fetchImpl, handleMcp };
+  return { origin, host, ed, pq, slhKid, jwks, facts, manifest, assets, anchor, logAt, pinnedKeyset, fetchImpl, handleMcp };
 }
 
 test("parseDohTxtData and parseDnsPins handle quoting, split TXT strings, v=cf3-slh, duplicates, and malformed records", () => {
@@ -1061,20 +1058,21 @@ test("a second signature never passes on its shape alone, on any Node.js", () =>
   if (!isNativeMlDsa65Supported()) assert.equal(res.error, "ml_dsa_65_unavailable");
 });
 
-test("verifySite fails closed without ML-DSA-65 support and explains why", async (t) => {
-  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+test("verifySite fails closed without ML-DSA-65 support and explains why", async () => {
   const site = await buildMockV3Site();
 
   // Positive control with native ML-DSA-65:
-  const pass = await verifySite(site.origin, { skipRekor: true, fetchImpl: site.fetchImpl });
-  assert.equal(pass.ok, true, JSON.stringify(pass.checks.filter((c) => !c.ok), null, 2));
-  assert.deepEqual(pass.notes, [unknownSiteKeysNote("example.test")]);
+  if (isNativeMlDsa65Supported()) {
+    const pass = await verifySite(site.origin, { skipRekor: true, fetchImpl: site.fetchImpl });
+    assert.equal(pass.ok, true, JSON.stringify(pass.checks.filter((c) => !c.ok), null, 2));
+    assert.deepEqual(pass.notes, [unknownSiteKeysNote("example.test")]);
+  }
 
-  // Same valid site without ML-DSA-65 on the machine must fail and state why:
+  // The same site must fail and state why: on a Node that is told it has no ML-DSA-65, and on one that has none.
   const fail = await verifySite(site.origin, {
     skipRekor: true,
     fetchImpl: site.fetchImpl,
-    mlDsa65Supported: false,
+    ...(isNativeMlDsa65Supported() ? { mlDsa65Supported: false } : {}),
   });
   assert.equal(fail.ok, false);
   const capCheck = fail.checks.find((c) => c.name.includes("Native FIPS-204 ML-DSA-65 verifier available"));
@@ -1543,12 +1541,31 @@ test("a document that is not JSON, lacks a field or never ends is one failed che
     assert.equal(res.checks.at(-1).ok, false, path);
     assert.equal(res.checks.at(-1).detail, said);
   }
+  // The same for what the site's tools answer.
+  for (const [tool, change, said] of [
+    ["manifest_proof", (a) => ({ ...a, audit_path: ["zz"] }), 'the answer of manifest_proof: "audit_path" is missing or malformed'],
+    ["soundings_head", (a) => ({ ...a, consistency: null }), 'the answer of soundings_head: "consistency.first_root" is missing or malformed'],
+    ["soundings_proof", (a) => ({ ...a, entry: 1 }), 'the answer of soundings_proof: "entry" is missing or malformed'],
+    ["presentation_challenge", (a) => ({ ...a, nonce: 7 }), 'the answer of presentation_challenge: "nonce" is missing or malformed'],
+    ["sounding_test_vector", (a) => ({ ...a, submission: { ...a.submission, sig_hex: "x" } }), 'the answer of sounding_test_vector: "submission.sig_hex" is missing or malformed'],
+  ]) {
+    const res = await verifySite(site.origin, { skipRekor: true, fetchImpl: changed(site, {}, { [tool]: change }), knownSiteKeys: site.pinnedKeyset });
+    assert.deepEqual([res.ok, res.checks.at(-1).detail], [false, said]);
+  }
   // An answer without an end is given up on early, not read into memory.
   let pieces = 0;
   const endless = () => new Response(new ReadableStream({ pull(c) { pieces++; c.enqueue(new Uint8Array(1 << 20).fill(32)); } }), { status: 200 });
   const res = await run({ "/soundings.json": endless });
   assert.match(res.checks.at(-1).detail, /\/soundings\.json is longer than the \d+ bytes it may have/);
   assert.ok(pieces < 24, `${pieces} pieces of a megabyte`);
+  pieces = 0;
+  const dns = await verifySite(site.origin, {
+    skipRekor: true,
+    knownSiteKeys: site.pinnedKeyset,
+    fetchImpl: (url, init) => (String(url).startsWith("https://dns.google/") ? endless() : site.fetchImpl(url, init)),
+  });
+  assert.match(dns.checks.find((c) => c.name.startsWith("DNSSEC validation")).detail, /Google: invalid JSON response/);
+  assert.ok(pieces < 4, `${pieces} pieces of a megabyte`);
   // A page file that goes on after its listed length is not that file.
   const longer = await run({ "/index.html": (text) => `${text}<script>1</script>` });
   assert.equal(longer.checks.find((c) => c.name.startsWith("Page asset statement"))?.ok, false);
@@ -1576,6 +1593,9 @@ test("the fresh nonce is checked whole: issuer, purpose, site, length, MAC and l
     return [check.ok, check.detail];
   };
   assert.deepEqual(await run({}), [true, "purpose=descent_begin ttl=120s"]);
+  // A clock that is up to five minutes off, either way.
+  assert.deepEqual(await run({ iat: now - 400, exp: now - 280 }), [true, "purpose=descent_begin ttl=120s"]);
+  assert.deepEqual(await run({ iat: now + 280, exp: now + 400 }), [true, "purpose=descent_begin ttl=120s"]);
   for (const [claims, answer, said] of [
     [{ iss: "did:web:elsewhere.test" }, {}, "it names another issuer"],
     [{ aud: "https://elsewhere.test/mcp#descent_begin" }, {}, "it is for another purpose or another site"],
@@ -1586,6 +1606,8 @@ test("the fresh nonce is checked whole: issuer, purpose, site, length, MAC and l
     [{ exp: now + 7200 }, {}, "it has no proper lifetime"],
     [{ exp: now }, {}, "it has no proper lifetime"],
     [{ iat: now - 4000, exp: now - 3880 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
+    [{ iat: now - 440, exp: now - 320 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
+    [{ iat: now + 320, exp: now + 440 }, {}, "it is not of now (or this machine's clock is more than five minutes off)"],
     [{}, { ok: false, error: "signing_unavailable" }, "signing_unavailable"],
     [{}, { challenge_token: "a.b.c" }, "its signature is not by the challenge key"],
   ]) assert.deepEqual(await run(claims, answer), [false, said]);
@@ -1594,14 +1616,19 @@ test("the fresh nonce is checked whole: issuer, purpose, site, length, MAC and l
 test("the log's head that proofs are asked of has to be the one that is signed, and a log that grows meanwhile is asked again", async (t) => {
   if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
   const site = await buildMockV3Site();
-  const run = async (tools) => {
-    const res = await verifySite(site.origin, { skipRekor: true, fetchImpl: changed(site, {}, tools), knownSiteKeys: site.pinnedKeyset });
+  const run = async (tools, paths = {}) => {
+    const res = await verifySite(site.origin, { skipRekor: true, fetchImpl: changed(site, paths, tools), knownSiteKeys: site.pinnedKeyset });
     return res.checks.find((c) => c.name.startsWith("Public Sounding log")).ok;
   };
   assert.equal(await run({ soundings_head: (head) => ({ ...head, root: "ab".repeat(32) }) }), false, "another head of the same size");
-  assert.equal(await run({ soundings_head: (head, times) => ({ ...head, size: times === 1 ? head.size + 1 : head.size }) }), true, "it had grown once");
   assert.equal(await run({ soundings_head: (head) => ({ ...head, size: head.size + 1 }) }), false, "it never agrees with what is signed");
   assert.equal(await run({ soundings_proof: (proof) => ({ ...proof, index: 0 }) }), false, "a proof of another entry");
+  // The signed log is the one of a moment ago, with one entry less than its head has by now. Asked again, it has caught up.
+  const earlier = await site.logAt(1);
+  let times = 0;
+  assert.equal(await run({}, { "/soundings.json": (text) => (++times === 1 ? earlier : text) }), true, "it grew once");
+  assert.equal(times, 2, "and was read again once");
+  assert.equal(await run({}, { "/soundings.json": () => earlier }), false, "it stays behind its own head");
 });
 
 test("Rekor is asked for both anchors: the manifest's has to be there, and a log head that is not there yet is a note", async (t) => {
@@ -1617,6 +1644,33 @@ test("Rekor is asked for both anchors: the manifest's has to be there, and a log
   assert.equal(new Set(hashes).size, 2);
   assert.deepEqual(res.checks.filter((c) => !c.ok).map((c) => c.detail), ["no Rekor entry found for manifest envelope hash"]);
   assert.deepEqual(res.notes, [LOG_HEAD_NOT_AT_REKOR_NOTE]);
+
+  // With an entry for each, both are checked to the end. An entry that is not of the envelope fails, and so does an answer of another form.
+  const rekor = standInRekor();
+  const { manifest_anchor: ofManifest, sounding_log_anchor: ofLog } = site.anchor;
+  const good = (block) => rekor.entryFor(block.envelope_sha256, block.payload_sha256, block.verifier_pem_b64);
+  const faults = async (forLog, found = ["an-entry"]) => {
+    const answers = { [`sha256:${ofManifest.envelope_sha256}`]: ["of-manifest"], [`sha256:${ofLog.envelope_sha256}`]: found };
+    const entries = { "of-manifest": good(ofManifest), "an-entry": forLog };
+    const run = await verifySite(site.origin, {
+      knownSiteKeys: site.pinnedKeyset,
+      rekorPublicKeyPem: rekor.pem,
+      fetchImpl: async (url, init) => {
+        if (!String(url).startsWith("https://rekor.sigstore.dev/")) return site.fetchImpl(url, init);
+        const id = String(url).split("/").at(-1);
+        return new Response(JSON.stringify(init.body ? answers[JSON.parse(init.body).hash] : { [id]: entries[id] }), { status: 200 });
+      },
+    });
+    assert.deepEqual(run.notes, []);
+    assert.equal(run.checks.find((c) => c.name.startsWith("Sigstore Rekor manifest"))?.ok, true);
+    const log = run.checks.find((c) => c.name.startsWith("Sigstore Rekor sounding log"));
+    assert.equal(run.ok, log.ok);
+    return log.ok ? "" : log.detail;
+  };
+  assert.equal(await faults(good(ofLog)), "");
+  assert.match(await faults(good(ofManifest)), /do not match expected DSSE envelope/);
+  assert.match(await faults({ ...good(ofLog), integratedTime: 1796360001 }), /SET signature verification failed/);
+  assert.match(await faults(good(ofLog), { hits: 1 }), /Rekor's answer is not a list of entries/);
 });
 
 test("built-in 9 key IDs for candlefish.ai reject live key swaps (even with matching DNS) and note unknown hosts", async (t) => {
