@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import { createServer } from "node:http";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   b64Encode,
   b64urlEncode,
@@ -11,9 +13,11 @@ import {
   canonicalJson,
   dssePae,
   ed25519JwkThumbprintFromRaw,
+  ed25519RawToSpkiPem,
   hexToBytes,
   importEd25519PublicJwk,
   isNativeMlDsa65Supported,
+  LOG_ANCHOR_PAYLOAD_TYPE,
   makePqProtectedHeaderB64u,
   makeProtectedHeaderB64u,
   MANIFEST_ANCHOR_PAYLOAD_TYPE,
@@ -24,6 +28,8 @@ import {
   pqJwkThumbprintFromRaw,
   pqPublicBytesFromJwk,
   pqRawToSpkiPem,
+  sha256,
+  sha256Hex,
   SIG_POLICY_V3,
   utf8Bytes,
   verifyDssePq,
@@ -42,7 +48,25 @@ import {
   solveChallenge,
   soundingIntroduceNonce,
 } from "../lib/sounding.mjs";
-import { parseDnsPin, parseDnsPins, verifySite } from "../lib/verify.mjs";
+import {
+  checkPinnedSiteKeys,
+  KNOWN_SITE_KEYS,
+  NO_RELEASE_DOCUMENT_NOTE,
+  parseDnsPin,
+  parseDnsPins,
+  parseDohTxtData,
+  RELEASE_DOCUMENT_SINCE,
+  RELEASE_MISMATCH_ERROR,
+  releaseMissingError,
+  resolveDnssecPins,
+  resolveSiteKeyset,
+  THIRD_SIGNATURE_UNCHECKED_NOTE,
+  UNKNOWN_KEYS_ERROR,
+  unknownSiteKeysNote,
+  verifySite,
+} from "../lib/verify.mjs";
+
+const execFileAsync = promisify(execFile);
 
 test("published SKILL.md check vectors: Morse, Life, and HKDF binding", async () => {
   assert.equal(decodeMorseTimeline([451, 150, 150, 150, 451, 150, 150, 451, 150, 150, 150, 150, 451, 150, 150]), "CF");
@@ -460,4 +484,1205 @@ test("Zero-dependency FIPS-204 ML-DSA-65 hybrid JWS and DSSE PAE companion verif
   assert.equal(verifyDssePq(pqRaw, MANIFEST_ANCHOR_PAYLOAD_TYPE, envelope, dssePqSig).verifiedMath, true);
   const tamperedDssePq = (dssePqSig.startsWith("A") ? "B" : "A") + dssePqSig.slice(1);
   assert.equal(verifyDssePq(pqRaw, MANIFEST_ANCHOR_PAYLOAD_TYPE, envelope, tamperedDssePq).ok, false);
+
+  // Fail closed when ML-DSA-65 is unavailable on the machine:
+  const pqUnavail = verifyPqCompactJws(pqRaw, pqHdr, payloadB64, pqToken, { mlDsa65Supported: false });
+  assert.equal(pqUnavail.ok, false);
+  assert.equal(pqUnavail.verifiedMath, false);
+  assert.equal(pqUnavail.error, "ml_dsa_65_unavailable");
+  assert.match(pqUnavail.reason, /Node\.js 24\.7.*OpenSSL 3\.5/i);
+
+  const hybUnavail = await verifyHybridJws({
+    typ,
+    classical,
+    pq: pqToken,
+    edKey: edPub,
+    edKid,
+    pqPubBytes: pqRaw,
+    pqKid,
+    requirePolicy: SIG_POLICY_V3,
+    mlDsa65Supported: false,
+  });
+  assert.equal(hybUnavail.ok, false);
+  assert.equal(hybUnavail.error, "ml_dsa_65_unavailable");
+  assert.match(hybUnavail.reason, /ML-DSA-65/);
+
+  const dsseUnavail = verifyDssePq(pqRaw, MANIFEST_ANCHOR_PAYLOAD_TYPE, envelope, dssePqSig, { mlDsa65Supported: false });
+  assert.equal(dsseUnavail.ok, false);
+  assert.equal(dsseUnavail.verifiedMath, false);
+  assert.equal(dsseUnavail.error, "ml_dsa_65_unavailable");
+  assert.match(dsseUnavail.reason, /ML-DSA-65/);
+});
+
+async function buildMockV3Site({
+  origin = "https://example.test",
+  includeThirdSignature = false,
+  thirdSignatureValue = undefined,
+  includeThirdKeyInPayload = false,
+  includeSlhKeysInJwks = false,
+  includeSlhKeyInFacts = false,
+  includeCf3SlhDns = false,
+  includeRelease = true,
+  releaseOverrides = {},
+  dnsOverrides = {},
+} = {}) {
+  const host = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
+  const did = `did:web:${host}`;
+  const dnsName = `_candlefish-keys.${host}`;
+
+  async function makeEdRole() {
+    const kp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const raw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+    const x = b64urlEncode(raw);
+    const kid = ed25519JwkThumbprintFromRaw(raw);
+    const jwk = { kty: "OKP", crv: "Ed25519", x, kid, alg: "Ed25519", use: "sig" };
+    return { kp, raw, x, kid, jwk };
+  }
+
+  function makePqRole() {
+    const kp = generateKeyPairSync("ml-dsa-65");
+    const spki = kp.publicKey.export({ type: "spki", format: "der" });
+    const raw = new Uint8Array(spki.subarray(spki.length - 1952));
+    const pub = b64urlEncode(raw);
+    const kid = pqJwkThumbprintFromRaw(raw);
+    const jwk = { kty: "AKP", alg: "ML-DSA-65", pub, kid, use: "sig" };
+    return { kp, raw, pub, kid, jwk };
+  }
+
+  const ed = {
+    manifest: await makeEdRole(),
+    online: await makeEdRole(),
+    log: await makeEdRole(),
+    assets: await makeEdRole(),
+    challenge: await makeEdRole(),
+  };
+  const pq = {
+    manifest: makePqRole(),
+    online: makePqRole(),
+    log: makePqRole(),
+    assets: makePqRole(),
+  };
+
+  const slhPubRaw = new Uint8Array(48).fill(0x5a);
+  const slhPub = b64urlEncode(slhPubRaw);
+  const slhKid = b64urlEncode(sha256(utf8Bytes(`{"alg":"SLH-DSA-SHA2-192s","kty":"AKP","pub":${JSON.stringify(slhPub)}}`)));
+  const slhJwk = { kty: "AKP", alg: "SLH-DSA-SHA2-192s", pub: slhPub, kid: slhKid, use: "sig" };
+
+  async function signHybrid(typ, edRole, pqRole, claimsObj) {
+    const payloadB64 = b64urlEncode(utf8Bytes(canonicalJson(claimsObj)));
+    const edHdr = makeProtectedHeaderB64u(typ, edRole.kid);
+    const edSig = new Uint8Array(await crypto.subtle.sign("Ed25519", edRole.kp.privateKey, utf8Bytes(`${edHdr}.${payloadB64}`)));
+    const classical = `${edHdr}.${payloadB64}.${b64urlEncode(edSig)}`;
+    const pqHdr = makePqProtectedHeaderB64u(typ, pqRole.kid);
+    const pqSig = nodeSign(null, Buffer.from(`${pqHdr}.${payloadB64}`, "utf8"), pqRole.kp.privateKey);
+    const pqToken = `${pqHdr}.${payloadB64}.${b64urlEncode(pqSig)}`;
+    return { classical, pqToken, payloadB64 };
+  }
+
+  async function signDsse(payloadType, edRole, pqRole, payloadObj) {
+    const payloadBytes = utf8Bytes(canonicalJson(payloadObj));
+    const pae = dssePae(payloadType, payloadBytes);
+    const edSig = new Uint8Array(await crypto.subtle.sign("Ed25519", edRole.kp.privateKey, pae));
+    const envelope = {
+      payloadType,
+      payload: b64Encode(payloadBytes),
+      signatures: [{ keyid: edRole.kid, sig: b64Encode(edSig) }],
+    };
+    const pqSig = b64Encode(nodeSign(null, Buffer.from(pae), pqRole.kp.privateKey));
+    return {
+      envelope,
+      envelope_sha256: sha256Hex(utf8Bytes(canonicalJson(envelope))),
+      payload_sha256: sha256Hex(payloadBytes),
+      verifier_pem_b64: b64Encode(utf8Bytes(ed25519RawToSpkiPem(edRole.raw))),
+      pq_signature: { alg: "ML-DSA-65", kid: pqRole.kid, sig: pqSig },
+    };
+  }
+
+  const jwks = {
+    keys: [ed.manifest.jwk, ed.online.jwk, ed.log.jwk, ed.assets.jwk, ed.challenge.jwk],
+    pq_keys: [pq.manifest.jwk, pq.online.jwk, pq.log.jwk, pq.assets.jwk],
+    sig_policy: { current: SIG_POLICY_V3 },
+    ...(includeSlhKeysInJwks ? { slh_keys: [slhJwk] } : {}),
+  };
+
+  const didDoc = {
+    id: did,
+    verificationMethod: [
+      ...[ed.manifest, ed.online, ed.log, ed.assets, ed.challenge].map((r) => ({
+        id: `${did}#${r.kid}`,
+        controller: did,
+        publicKeyJwk: r.jwk,
+      })),
+      ...[pq.manifest, pq.online, pq.log, pq.assets].map((r) => ({
+        id: `${did}#${r.kid}`,
+        controller: did,
+        publicKeyJwk: r.jwk,
+      })),
+    ],
+  };
+
+  const facts = {
+    web: { did, origin },
+    verification: {
+      keys: [
+        { role: "manifest", kid: ed.manifest.kid },
+        { role: "online", kid: ed.online.kid },
+        { role: "log", kid: ed.log.kid },
+        { role: "assets", kid: ed.assets.kid },
+        { role: "challenge", kid: ed.challenge.kid },
+        ...(includeSlhKeyInFacts ? [{ role: "manifest", alg: "SLH-DSA-SHA2-192s", kid: slhKid }] : []),
+      ],
+      second_keys: [
+        { role: "manifest", alg: "ML-DSA-65", kid: pq.manifest.kid },
+        { role: "online", alg: "ML-DSA-65", kid: pq.online.kid },
+        { role: "log", alg: "ML-DSA-65", kid: pq.log.kid },
+        { role: "assets", alg: "ML-DSA-65", kid: pq.assets.kid },
+      ],
+    },
+  };
+  const indexHtmlBytes = utf8Bytes("<!doctype html><title>example</title>");
+  const assetEntries = [
+    { len: indexHtmlBytes.length, path: "/index.html", sha256: sha256Hex(indexHtmlBytes), type: "text/html; charset=utf-8" },
+  ];
+  const assetsDigest = sha256Hex(utf8Bytes(canonicalJson(assetEntries)));
+
+  const factsText = JSON.stringify(facts);
+  const factsBytes = utf8Bytes(factsText);
+  const factsDigestBytes = sha256(factsBytes);
+  const factsSha = bytesToHex(factsDigestBytes);
+
+  let releaseSignedBytes = null;
+  let releaseServedBytes = null;
+  let releaseSignedDigestBytes = null;
+  let releaseSignedSha = null;
+  if (includeRelease) {
+    const releaseObj =
+      releaseOverrides.rawBody !== undefined
+        ? null
+        : {
+            v: 1,
+            ...(releaseOverrides.omitIssuer ? {} : { issuer: releaseOverrides.issuer ?? did }),
+            files:
+              releaseOverrides.files !== undefined
+                ? releaseOverrides.files
+                : {
+                    count: releaseOverrides.count !== undefined ? releaseOverrides.count : assetEntries.length,
+                    digest: releaseOverrides.digest !== undefined ? releaseOverrides.digest : assetsDigest,
+                    list: `${origin}/assets.json`,
+                  },
+          };
+    const signedText = releaseOverrides.rawBody !== undefined ? releaseOverrides.rawBody : `${JSON.stringify(releaseObj, null, 2)}\n`;
+    releaseSignedBytes = utf8Bytes(signedText);
+    releaseServedBytes =
+      releaseOverrides.servedBody !== undefined ? utf8Bytes(releaseOverrides.servedBody) : releaseSignedBytes;
+    releaseSignedDigestBytes = sha256(releaseSignedBytes);
+    releaseSignedSha = bytesToHex(releaseSignedDigestBytes);
+  }
+
+  const manifestEntries = [
+    { len: factsBytes.length, path: "/facts.json", sha256: factsSha, type: "application/json; charset=utf-8" },
+    ...(includeRelease
+      ? [{ len: releaseSignedBytes.length, path: "/release.json", sha256: releaseSignedSha, type: "application/json; charset=utf-8" }]
+      : []),
+  ];
+  const manifestLeafHashes = manifestEntries.map((e) => merkleLeafHash(utf8Bytes(canonicalJson(e))));
+  const manifestRoot = bytesToHex(merkleTreeHead(manifestLeafHashes));
+  const now = Math.floor(Date.now() / 1000);
+  const sthClaims = {
+    v: 1,
+    iss: did,
+    root: manifestRoot,
+    size: manifestEntries.length,
+    iat: now,
+    sig: { policy: SIG_POLICY_V3, kids: [ed.manifest.kid, pq.manifest.kid] },
+    ...(includeThirdKeyInPayload ? { slh: { alg: "SLH-DSA-SHA2-192s", kid: slhKid } } : {}),
+  };
+  const sthSigned = await signHybrid("cf-sth+jwt", ed.manifest, pq.manifest, sthClaims);
+  const slhHdr = makeProtectedHeaderB64u("cf-sth+jwt", slhKid, "SLH-DSA-SHA2-192s");
+  const defaultSthSlh = `${slhHdr}.${sthSigned.payloadB64}.${b64urlEncode(new Uint8Array(16224).fill(0x33))}`;
+  const manifest = {
+    v: 1,
+    issuer: did,
+    iat: now,
+    size: manifestEntries.length,
+    root: manifestRoot,
+    entries: manifestEntries,
+    history: [],
+    sth: sthSigned.classical,
+    sth_pq: sthSigned.pqToken,
+    ...(includeThirdSignature ? { sth_slh: thirdSignatureValue !== undefined ? thirdSignatureValue : defaultSthSlh } : {}),
+  };
+
+  const assetsSigned = await signHybrid("cf-assets+jwt", ed.assets, pq.assets, {
+    v: 1,
+    iss: did,
+    count: assetEntries.length,
+    digest: assetsDigest,
+    iat: now,
+    sig: { policy: SIG_POLICY_V3, kids: [ed.assets.kid, pq.assets.kid] },
+  });
+  const assets = {
+    entries: assetEntries,
+    digest: assetsDigest,
+    statement: assetsSigned.classical,
+    statement_pq: assetsSigned.pqToken,
+  };
+
+  const logEntries = [
+    { seq: 0, jti: "jti-0", iat: now - 10 },
+    { seq: 1, jti: "jti-1", iat: now - 5 },
+  ];
+  const logLeafHashes = logEntries.map((e) => merkleLeafHash(utf8Bytes(canonicalJson(e))));
+  const logFirstRoot = bytesToHex(merkleTreeHead(logLeafHashes.slice(0, 1)));
+  const logRoot = bytesToHex(merkleTreeHead(logLeafHashes));
+  const logSigned = await signHybrid("cf-log+jwt", ed.log, pq.log, {
+    v: 1,
+    iss: did,
+    size: logEntries.length,
+    root: logRoot,
+    iat: now,
+    sig: { policy: SIG_POLICY_V3, kids: [ed.log.kid, pq.log.kid] },
+  });
+  const soundings = {
+    size: logEntries.length,
+    root: logRoot,
+    checkpoint: logSigned.classical,
+    checkpoint_pq: logSigned.pqToken,
+    entries: logEntries,
+  };
+
+  const anchor = {
+    manifest_anchor: await signDsse(MANIFEST_ANCHOR_PAYLOAD_TYPE, ed.manifest, pq.manifest, {
+      v: 1,
+      iss: did,
+      root: manifest.root,
+      size: manifest.size,
+      sth_sha256: sha256Hex(utf8Bytes(manifest.sth)),
+    }),
+    sounding_log_anchor: await signDsse(LOG_ANCHOR_PAYLOAD_TYPE, ed.log, pq.log, {
+      v: 1,
+      iss: did,
+      size: soundings.size,
+      root: soundings.root,
+      checkpoint_sha256: sha256Hex(utf8Bytes(soundings.checkpoint)),
+    }),
+  };
+
+  const chNonce = b64urlEncode(new Uint8Array(16).fill(7));
+  const chHdr = makeProtectedHeaderB64u("cf-nonce+jwt", ed.challenge.kid);
+  const chPayload = b64urlEncode(
+    utf8Bytes(
+      canonicalJson({
+        v: 1,
+        iss: did,
+        aud: `${origin}/mcp#descent_begin`,
+        iat: now,
+        exp: now + 120,
+        n: chNonce,
+        mac: b64urlEncode(new Uint8Array(32).fill(9)),
+      })
+    )
+  );
+  const chSig = new Uint8Array(await crypto.subtle.sign("Ed25519", ed.challenge.kp.privateKey, utf8Bytes(`${chHdr}.${chPayload}`)));
+  const challengeToken = `${chHdr}.${chPayload}.${b64urlEncode(chSig)}`;
+
+  const cryptography = {
+    inventory: 4,
+    algorithms: [
+      { id: "ml-dsa-65@2", status: "in_use" },
+      { id: "wesolowski-vdf-rsa2048@1", status: "in_use" },
+      { id: "argon2id@1", status: "in_use" },
+      { id: "hmac-sha-256@1", status: "in_use" },
+      { id: "ml-dsa-65@1", status: "retired" },
+      { id: "scrypt@1", status: "retired" },
+    ],
+    keys: { published: Array.from({ length: 9 }, (_, i) => ({ index: i })) },
+  };
+
+  // Build valid sounding_test_vector bound to manifest leaf 0 (/facts.json).
+  const MORSE = {
+    A: ".-", B: "-...", C: "-.-.", D: "-..", E: ".", F: "..-.", G: "--.", H: "....",
+    I: "..", J: ".---", K: "-.-", L: ".-..", M: "--", N: "-.", O: "---", P: ".--.",
+    Q: "--.-", R: ".-.", S: "...", T: "-", U: "..-", V: "...-", W: ".--", X: "-..-",
+    Y: "-.--", Z: "--..",
+    0: "-----", 1: ".----", 2: "..---", 3: "...--", 4: "....-",
+    5: ".....", 6: "-....", 7: "--...", 8: "---..", 9: "----.",
+  };
+  const callsign = "CANDLEFISH01";
+  const keyingMs = [];
+  for (let c = 0; c < callsign.length; c++) {
+    const code = MORSE[callsign[c]];
+    for (let s = 0; s < code.length; s++) {
+      keyingMs.push(code[s] === "-" ? 450 : 150);
+      if (!(c === callsign.length - 1 && s === code.length - 1)) {
+        keyingMs.push(s === code.length - 1 ? 450 : 150);
+      }
+    }
+  }
+  const plainInstr = new Uint8Array(49);
+  plainInstr.set(utf8Bytes(callsign), 0);
+  plainInstr[12] = 0;
+  plainInstr.set(hexToBytes("000102030405060708090a0b0c0d0e0f"), 13);
+  plainInstr.set(new Uint8Array([0, 0, 0, 0]), 29);
+  plainInstr.set(new Uint8Array(16), 33);
+  let lfsr = 0x123456789an;
+  const lfsrMask = 0x800000002dn;
+  const lfsrBits = [];
+  for (let i = 0; i < plainInstr.length * 8; i++) {
+    const b = Number(lfsr & 1n);
+    lfsrBits.push(b);
+    lfsr >>= 1n;
+    if (b) lfsr ^= lfsrMask;
+  }
+  const stream = new Uint8Array(plainInstr.length);
+  for (let i = 0; i < plainInstr.length; i++) {
+    let kb = 0;
+    for (let b = 0; b < 8; b++) kb = (kb << 1) | lfsrBits[i * 8 + b];
+    stream[i] = plainInstr[i] ^ kb;
+  }
+  const vecChallenge = {
+    ok: true,
+    test_only: true,
+    manifest_root: manifestRoot,
+    manifest_size: manifestEntries.length,
+    difficulty: 4,
+    beacon: { unit: "ms", starts: "on", keying_ms: keyingMs },
+    stream_hex: bytesToHex(stream),
+    challenge: `eyJhbGciOiJFZDI1NTE5In0.eyJ0ZXN0IjoxfQ.${"A".repeat(86)}`,
+  };
+  const solvedVec = await solveChallenge(vecChallenge, async () => ({
+    docBytes: factsBytes,
+    auditPath: merkleAuditPath(0, manifestLeafHashes).map(bytesToHex),
+  }));
+  const soundingTestVector = {
+    ...vecChallenge,
+    submission: solvedVec.args,
+  };
+
+  const baseTxtRecords = [
+    `v=cf1; manifest=${ed.manifest.kid}; online=${ed.online.kid}`,
+    `v=cf2-pq; manifest_pq=${pq.manifest.kid}; online_pq=${pq.online.kid}; log_pq=${pq.log.kid}; assets_pq=${pq.assets.kid}`,
+    `v=cf2-roles; log=${ed.log.kid}; assets=${ed.assets.kid}; challenge=${ed.challenge.kid}`,
+    ...(includeCf3SlhDns ? [`v=cf3-slh; manifest_slh=${slhKid}`] : []),
+  ];
+
+  function buildDohResponse(resolverKey, quoteStyle) {
+    const cfg = dnsOverrides[resolverKey] || {};
+    if (cfg.throwError) throw new Error(cfg.throwError);
+    if (cfg.httpStatus) return new Response("error", { status: cfg.httpStatus });
+    const records = cfg.txtRecords || baseTxtRecords;
+    const ownerName = quoteStyle === "google" ? `${dnsName}.` : dnsName;
+    const answers = records.map((txt) => {
+      let data = txt;
+      if (cfg.splitTxt && txt.length > 30) {
+        data = `"${txt.slice(0, 30)}" "${txt.slice(30)}"`;
+      } else if (quoteStyle === "cloudflare") {
+        data = `"${txt}"`;
+      }
+      return { name: ownerName, type: 16, TTL: 300, data };
+    });
+    if (cfg.includeRrsig !== false) {
+      answers.push({ name: ownerName, type: 46, TTL: 300, data: "TXT 13 3 300 1800000000 1790000000 1 example.test. AA==" });
+    }
+    const payload = {
+      Status: cfg.status ?? 0,
+      TC: cfg.tc ?? false,
+      RD: true,
+      RA: true,
+      AD: cfg.ad ?? true,
+      CD: cfg.cd ?? false,
+      Answer: answers,
+    };
+    return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/dns-json" } });
+  }
+
+  function handleMcp(body) {
+    const tool = body?.params?.name;
+    let structuredContent = { ok: false };
+    if (tool === "manifest_proof") {
+      structuredContent = {
+        ok: true,
+        index: 0,
+        size: manifestEntries.length,
+        audit_path: merkleAuditPath(0, manifestLeafHashes).map(bytesToHex),
+      };
+    } else if (tool === "soundings_proof") {
+      structuredContent = {
+        ok: true,
+        index: 1,
+        size: logEntries.length,
+        entry: logEntries[1],
+        audit_path: merkleAuditPath(1, logLeafHashes).map(bytesToHex),
+      };
+    } else if (tool === "soundings_head") {
+      structuredContent = {
+        ok: true,
+        size: logEntries.length,
+        root: logRoot,
+        consistency: {
+          first_root: logFirstRoot,
+          consistency_path: [bytesToHex(logLeafHashes[1])],
+        },
+      };
+    } else if (tool === "soundings_entries") {
+      structuredContent = { ok: true, entries: [logEntries[0]] };
+    } else if (tool === "presentation_challenge") {
+      structuredContent = {
+        ok: true,
+        purpose: body.params.arguments?.purpose || "descent_begin",
+        nonce: chNonce,
+        challenge_token: challengeToken,
+        expires_at: now + 120,
+      };
+    } else if (tool === "sounding_test_vector") {
+      structuredContent = soundingTestVector;
+    }
+    return { jsonrpc: "2.0", id: body?.id ?? 1, result: { structuredContent } };
+  }
+
+  const fetchImpl = async (url, init = {}) => {
+    const s = String(url);
+    if (s.startsWith("https://cloudflare-dns.com/dns-query")) {
+      return buildDohResponse("cloudflare", "cloudflare");
+    }
+    if (s.startsWith("https://dns.google/resolve")) {
+      return buildDohResponse("google", "google");
+    }
+    if (s === `${origin}/.well-known/jwks.json`) {
+      return new Response(JSON.stringify(jwks), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (s === `${origin}/.well-known/did.json`) {
+      return new Response(JSON.stringify(didDoc), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (s === `${origin}/facts.json`) {
+      return new Response(factsText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ETag: `"${factsSha}"`,
+          "Repr-Digest": `sha-256=:${b64Encode(factsDigestBytes)}:`,
+        },
+      });
+    }
+    if (includeRelease && s === `${origin}/release.json`) {
+      const servedDigestBytes = sha256(releaseServedBytes);
+      const servedSha = bytesToHex(servedDigestBytes);
+      return new Response(releaseServedBytes, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ETag: `"${servedSha}"`,
+          "Repr-Digest": `sha-256=:${b64Encode(servedDigestBytes)}:`,
+        },
+      });
+    }
+    if (s === `${origin}/manifest.json`) {
+      return new Response(JSON.stringify(manifest), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (s === `${origin}/assets.json`) {
+      return new Response(JSON.stringify(assets), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (s === `${origin}/index.html`) {
+      return new Response(indexHtmlBytes, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    }
+    if (s === `${origin}/anchor.json`) {
+      return new Response(JSON.stringify(anchor), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (s === `${origin}/soundings.json`) {
+      return new Response(JSON.stringify(soundings), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (s === `${origin}/cryptography.json`) {
+      return new Response(JSON.stringify(cryptography), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (s === `${origin}/mcp`) {
+      const body = JSON.parse(init.body || "{}");
+      return new Response(JSON.stringify(handleMcp(body)), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const pinnedKeyset = {
+    [host]: {
+      ed25519: {
+        manifest: ed.manifest.kid,
+        online: ed.online.kid,
+        log: ed.log.kid,
+        assets: ed.assets.kid,
+        challenge: ed.challenge.kid,
+      },
+      ml_dsa_65: {
+        manifest: pq.manifest.kid,
+        online: pq.online.kid,
+        log: pq.log.kid,
+        assets: pq.assets.kid,
+      },
+    },
+  };
+
+  return { origin, host, ed, pq, slhKid, jwks, facts, manifest, assets, pinnedKeyset, fetchImpl, handleMcp };
+}
+
+test("parseDohTxtData and parseDnsPins handle quoting, split TXT strings, v=cf3-slh, duplicates, and malformed records", () => {
+  const k = (ch) => ch.repeat(43);
+  assert.equal(parseDohTxtData(`v=cf1; manifest=${k("A")}; online=${k("B")}`), `v=cf1; manifest=${k("A")}; online=${k("B")}`);
+  assert.equal(parseDohTxtData(`"v=cf1; manifest=${k("A")}; online=${k("B")}"`), `v=cf1; manifest=${k("A")}; online=${k("B")}`);
+  assert.equal(
+    parseDohTxtData(`"v=cf1; manifest=${k("A")}; " "online=${k("B")}"`),
+    `v=cf1; manifest=${k("A")}; online=${k("B")}`
+  );
+  assert.equal(parseDohTxtData('"unclosed'), null);
+  assert.equal(parseDohTxtData('"ok" trailing'), null);
+
+  const pins = parseDnsPins([
+    `v=cf1; manifest=${k("A")}; online=${k("B")}`,
+    `v=cf3-slh; manifest_slh=${k("Z")}`,
+    "v=spf1 -all",
+  ]);
+  assert.equal(pins.cf1?.manifest, k("A"));
+  assert.equal(pins.cf3Slh?.manifest_slh, k("Z"));
+  assert.deepEqual(pins.duplicates, []);
+  assert.deepEqual(pins.malformed, []);
+
+  const dup = parseDnsPins([
+    `v=cf1; manifest=${k("A")}; online=${k("B")}`,
+    `v=cf1; manifest=${k("C")}; online=${k("D")}`,
+  ]);
+  assert.equal(dup.cf1, null);
+  assert.deepEqual(dup.duplicates, ["v=cf1"]);
+
+  const bad = parseDnsPins(["v=cf3-slh; manifest_slh=too-short"]);
+  assert.equal(bad.cf3Slh, null);
+  assert.deepEqual(bad.malformed, ["v=cf3-slh"]);
+});
+
+test("verifySite fails closed without ML-DSA-65 support and explains why", async () => {
+  if (!isNativeMlDsa65Supported()) return;
+  const site = await buildMockV3Site();
+
+  // Positive control with native ML-DSA-65:
+  const pass = await verifySite(site.origin, { skipRekor: true, fetchImpl: site.fetchImpl });
+  assert.equal(pass.ok, true, JSON.stringify(pass.checks.filter((c) => !c.ok), null, 2));
+  assert.deepEqual(pass.notes, [unknownSiteKeysNote("example.test")]);
+
+  // Same valid site without ML-DSA-65 on the machine must fail and state why:
+  const fail = await verifySite(site.origin, {
+    skipRekor: true,
+    fetchImpl: site.fetchImpl,
+    mlDsa65Supported: false,
+  });
+  assert.equal(fail.ok, false);
+  const capCheck = fail.checks.find((c) => c.name.includes("Native FIPS-204 ML-DSA-65 verifier available"));
+  assert.equal(capCheck?.ok, false);
+  assert.match(capCheck?.detail || "", /Node\.js 24\.7.*OpenSSL 3\.5/i);
+
+  for (const label of [
+    "Manifest STH verifies",
+    "Page asset statement",
+    "/anchor.json manifest DSSE",
+    "Public Sounding log dual-signed checkpoint",
+    "/anchor.json sounding log DSSE",
+  ]) {
+    const check = fail.checks.find((c) => c.name.includes(label));
+    assert.equal(check?.ok, false, `${label} must fail when ML-DSA-65 is unavailable`);
+    assert.match(check?.detail || "", /ML-DSA-65/i, `${label} must state why it failed`);
+  }
+  assert.equal(
+    fail.checks.some((c) => /structural/i.test(c.detail || "")),
+    false,
+    "verifier must never claim structural-only pass"
+  );
+});
+
+test("verifySite checks DNSSEC AD=true across two resolvers and reports unsigned, unreachable, or disagreeing answers", async () => {
+  if (!isNativeMlDsa65Supported()) return;
+
+  // Split TXT strings + AD=true on both Cloudflare and Google pass:
+  const okSite = await buildMockV3Site({
+    dnsOverrides: {
+      cloudflare: { splitTxt: true },
+      google: { splitTxt: false },
+    },
+  });
+  const okRes = await verifySite(okSite.origin, { skipRekor: true, fetchImpl: okSite.fetchImpl });
+  assert.equal(okRes.ok, true, JSON.stringify(okRes.checks.filter((c) => !c.ok), null, 2));
+  const okDnssec = okRes.checks.find((c) => c.name.includes("DNSSEC validation"));
+  assert.equal(okDnssec?.ok, true);
+  assert.match(okDnssec?.detail || "", /Cloudflare AD=true.*Google AD=true/);
+
+  // Unsigned response (AD=false on one resolver) fails DNSSEC and does not emit passing pin checks:
+  const adFalseSite = await buildMockV3Site({
+    dnsOverrides: { cloudflare: { ad: false } },
+  });
+  const adFalseRes = await verifySite(adFalseSite.origin, { skipRekor: true, fetchImpl: adFalseSite.fetchImpl });
+  assert.equal(adFalseRes.ok, false);
+  const adFalseCheck = adFalseRes.checks.find((c) => c.name.includes("DNSSEC validation"));
+  assert.equal(adFalseCheck?.ok, false);
+  assert.match(adFalseCheck?.detail || "", /Cloudflare.*AD=false/i);
+  assert.equal(
+    adFalseRes.checks.some((c) => c.name.includes("DNS TXT _candlefish-keys pin (v=cf1)")),
+    false
+  );
+
+  // CD=true (checking disabled) fails even if AD=true:
+  const cdTrueSite = await buildMockV3Site({
+    dnsOverrides: { google: { ad: true, cd: true } },
+  });
+  const cdTrueRes = await verifySite(cdTrueSite.origin, { skipRekor: true, fetchImpl: cdTrueSite.fetchImpl });
+  assert.equal(cdTrueRes.ok, false);
+  assert.match(
+    cdTrueRes.checks.find((c) => c.name.includes("DNSSEC validation"))?.detail || "",
+    /CD=true/
+  );
+
+  // Unreachable resolver fails and states plainly that DNSSEC could not be checked:
+  const unreachableSite = await buildMockV3Site({
+    dnsOverrides: { google: { throwError: "connect ECONNREFUSED" } },
+  });
+  const unreachableRes = await verifySite(unreachableSite.origin, { skipRekor: true, fetchImpl: unreachableSite.fetchImpl });
+  assert.equal(unreachableRes.ok, false);
+  const unreachableCheck = unreachableRes.checks.find((c) => c.name.includes("DNSSEC validation"));
+  assert.equal(unreachableCheck?.ok, false);
+  assert.match(unreachableCheck?.detail || "", /Could not check DNSSEC from two resolvers/i);
+  assert.match(unreachableCheck?.detail || "", /Google.*ECONNREFUSED/);
+
+  // HTTP 503 on a resolver also reports that DNSSEC could not be checked:
+  const httpErrSite = await buildMockV3Site({
+    dnsOverrides: { cloudflare: { httpStatus: 503 } },
+  });
+  const httpErrRes = await verifySite(httpErrSite.origin, { skipRekor: true, fetchImpl: httpErrSite.fetchImpl });
+  assert.equal(httpErrRes.ok, false);
+  assert.match(
+    httpErrRes.checks.find((c) => c.name.includes("DNSSEC validation"))?.detail || "",
+    /Could not check DNSSEC from two resolvers.*Cloudflare: HTTP 503/i
+  );
+
+  // Resolver disagreement (both AD=true with different pins) fails:
+  const disagreeSite = await buildMockV3Site({
+    dnsOverrides: {
+      google: {
+        txtRecords: [
+          `v=cf1; manifest=${"A".repeat(43)}; online=${"B".repeat(43)}`,
+          `v=cf2-pq; manifest_pq=${"C".repeat(43)}; online_pq=${"D".repeat(43)}; log_pq=${"E".repeat(43)}; assets_pq=${"F".repeat(43)}`,
+          `v=cf2-roles; log=${"G".repeat(43)}; assets=${"H".repeat(43)}; challenge=${"I".repeat(43)}`,
+        ],
+      },
+    },
+  });
+  const disagreeRes = await verifySite(disagreeSite.origin, { skipRekor: true, fetchImpl: disagreeSite.fetchImpl });
+  assert.equal(disagreeRes.ok, false);
+  assert.match(
+    disagreeRes.checks.find((c) => c.name.includes("DNSSEC validation"))?.detail || "",
+    /disagreed/i
+  );
+
+  // Fewer than two configured resolvers fails cleanly:
+  const oneResolver = await resolveDnssecPins("_candlefish-keys.example.test", {
+    fetchImpl: okSite.fetchImpl,
+    resolvers: [{ name: "Cloudflare", url: "https://cloudflare-dns.com/dns-query?name={name}&type=TXT&do=1" }],
+  });
+  assert.equal(oneResolver.ok, false);
+  assert.match(oneResolver.reason, /fewer than two/i);
+});
+
+test("verifySite and CLI pass a manifest carrying a third signature (sth_slh) with a plain unchecked note, and reject stripped or malformed sth_slh", async () => {
+  if (!isNativeMlDsa65Supported()) return;
+
+  // Full three-signature release shape: sth_slh, third key in payload beside sig, slh_keys in JWKS, SLH key in facts, and v=cf3-slh in DNS.
+  const threeSigFull = await buildMockV3Site({
+    includeThirdSignature: true,
+    includeThirdKeyInPayload: true,
+    includeSlhKeysInJwks: true,
+    includeSlhKeyInFacts: true,
+    includeCf3SlhDns: true,
+  });
+  const fullRes = await verifySite(threeSigFull.origin, {
+    skipRekor: true,
+    fetchImpl: threeSigFull.fetchImpl,
+    knownSiteKeys: threeSigFull.pinnedKeyset,
+  });
+  assert.equal(fullRes.ok, true, JSON.stringify(fullRes.checks.filter((c) => !c.ok), null, 2));
+  assert.deepEqual(fullRes.notes, [THIRD_SIGNATURE_UNCHECKED_NOTE]);
+
+  // Staged rollout: sth_slh present before DNS publishes v=cf3-slh.
+  const threeSigPreDns = await buildMockV3Site({
+    includeThirdSignature: true,
+    includeThirdKeyInPayload: true,
+    includeSlhKeysInJwks: true,
+    includeCf3SlhDns: false,
+  });
+  const preDnsRes = await verifySite(threeSigPreDns.origin, {
+    skipRekor: true,
+    fetchImpl: threeSigPreDns.fetchImpl,
+    knownSiteKeys: threeSigPreDns.pinnedKeyset,
+  });
+  assert.equal(preDnsRes.ok, true, JSON.stringify(preDnsRes.checks.filter((c) => !c.ok), null, 2));
+  assert.deepEqual(preDnsRes.notes, [THIRD_SIGNATURE_UNCHECKED_NOTE]);
+
+  // Stripped third signature: DNS announces v=cf3-slh, but /manifest.json omits sth_slh.
+  const strippedSite = await buildMockV3Site({
+    includeThirdSignature: false,
+    includeCf3SlhDns: true,
+  });
+  const strippedRes = await verifySite(strippedSite.origin, { skipRekor: true, fetchImpl: strippedSite.fetchImpl });
+  assert.equal(strippedRes.ok, false);
+  const strippedSth = strippedRes.checks.find((c) => c.name.includes("Manifest STH verifies"));
+  assert.equal(strippedSth?.ok, false);
+  assert.match(strippedSth?.detail || "", /v=cf3-slh.*no sth_slh/i);
+
+  // Malformed sth_slh (null or non-JWS string) fails.
+  for (const badVal of [null, "", "not-a-compact-jws"]) {
+    const badSite = await buildMockV3Site({
+      includeThirdSignature: true,
+      thirdSignatureValue: badVal,
+    });
+    const badRes = await verifySite(badSite.origin, { skipRekor: true, fetchImpl: badSite.fetchImpl });
+    assert.equal(badRes.ok, false);
+    const badSth = badRes.checks.find((c) => c.name.includes("Manifest STH verifies"));
+    assert.equal(badSth?.ok, false);
+    assert.match(badSth?.detail || "", /sth_slh.*not a compact JWS/i);
+  }
+
+  // End-to-end CLI verification prints the plain unchecked note line and exits 0.
+  const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), "..", "bin", "candlefish-sounding.mjs");
+  const server = createServer();
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  const localOrigin = `http://127.0.0.1:${port}`;
+  const localSite = await buildMockV3Site({
+    origin: localOrigin,
+    includeThirdSignature: true,
+    includeThirdKeyInPayload: true,
+    includeSlhKeysInJwks: true,
+  });
+  server.on("request", async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = chunks.length ? Buffer.concat(chunks).toString("utf8") : undefined;
+    const response = await localSite.fetchImpl(`${localOrigin}${req.url}`, { method: req.method, body });
+    const headers = {};
+    response.headers.forEach((v, k) => {
+      headers[k] = v;
+    });
+    res.writeHead(response.status, headers);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  try {
+    const { stdout } = await execFileAsync(process.execPath, [
+      cliPath,
+      "verify",
+      localOrigin,
+      "--skip-dns",
+      "--skip-rekor",
+    ]);
+    assert.ok(stdout.includes(`note ${THIRD_SIGNATURE_UNCHECKED_NOTE}`), `Expected plain note line in stdout:\n${stdout}`);
+    assert.match(stdout, /\d+\/\d+ checks passed/);
+
+    const { stdout: jsonOut } = await execFileAsync(process.execPath, [
+      cliPath,
+      "verify",
+      localOrigin,
+      "--skip-dns",
+      "--skip-rekor",
+      "--json",
+    ]);
+    const parsed = JSON.parse(jsonOut);
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.notes, [unknownSiteKeysNote("127.0.0.1"), THIRD_SIGNATURE_UNCHECKED_NOTE]);
+  } finally {
+    await new Promise((resolveClose) => server.close(resolveClose));
+  }
+});
+
+test("verifySite and CLI bind /assets.json to offline-signed /release.json when listed, and note its absence otherwise", async () => {
+  if (!isNativeMlDsa65Supported()) return;
+
+  // 1. Matching /release.json listed in /manifest.json passes with zero release notes.
+  const goodSite = await buildMockV3Site({ includeRelease: true });
+  const goodRes = await verifySite(goodSite.origin, {
+    skipRekor: true,
+    fetchImpl: goodSite.fetchImpl,
+    knownSiteKeys: goodSite.pinnedKeyset,
+  });
+  assert.equal(goodRes.ok, true, JSON.stringify(goodRes.checks.filter((c) => !c.ok), null, 2));
+  assert.deepEqual(goodRes.notes, []);
+  const goodRel = goodRes.checks.find((c) => c.name.includes("/release.json"));
+  assert.equal(goodRel?.ok, true);
+  assert.match(goodRel?.detail || "", /^count=1 digest=[0-9a-f]{16}\.\.\.$/);
+
+  // 2. Site without /release.json in /manifest.json passes with a plain note.
+  const noRelSite = await buildMockV3Site({ includeRelease: false });
+  const noRelRes = await verifySite(noRelSite.origin, {
+    skipRekor: true,
+    fetchImpl: noRelSite.fetchImpl,
+    knownSiteKeys: noRelSite.pinnedKeyset,
+  });
+  assert.equal(noRelRes.ok, true, JSON.stringify(noRelRes.checks.filter((c) => !c.ok), null, 2));
+  assert.equal(
+    noRelRes.checks.some((c) => c.name.includes("/release.json")),
+    false,
+    "should not add a /release.json check when /manifest.json does not list it"
+  );
+  assert.deepEqual(noRelRes.notes, [NO_RELEASE_DOCUMENT_NOTE]);
+
+  // 2b. A site known to have the document cannot go back to a signed list without it: every signature is good and it fails.
+  assert.deepEqual(RELEASE_DOCUMENT_SINCE, { "candlefish.ai": "2026-12-23" });
+  const putBackHost = new URL(noRelSite.origin).hostname;
+  const putBackRes = await verifySite(noRelSite.origin, {
+    skipRekor: true,
+    fetchImpl: noRelSite.fetchImpl,
+    knownSiteKeys: noRelSite.pinnedKeyset,
+    releaseDocumentSince: { [putBackHost]: "2026-12-23" },
+  });
+  assert.equal(putBackRes.ok, false);
+  assert.deepEqual(
+    putBackRes.checks.filter((c) => !c.ok).map((c) => c.detail),
+    [releaseMissingError("2026-12-23")],
+    "nothing else fails, so nothing else would have told"
+  );
+  for (const origin of ["https://candlefish.ai", "https://CANDLEFISH.AI."]) {
+    const older = await buildMockV3Site({ origin, includeRelease: false });
+    const olderRes = await verifySite(origin, { skipRekor: true, fetchImpl: older.fetchImpl, knownSiteKeys: { "candlefish.ai": Object.values(older.pinnedKeyset)[0] } });
+    assert.ok(olderRes.checks.some((c) => !c.ok && c.detail === releaseMissingError("2026-12-23")), `${origin} by default`);
+  }
+
+  // 3. Mismatched files.digest (e.g. online assets keys re-signed a tampered asset list) fails with exact message.
+  const badDigestSite = await buildMockV3Site({
+    includeRelease: true,
+    releaseOverrides: { digest: "ff".repeat(32) },
+  });
+  const badDigestRes = await verifySite(badDigestSite.origin, {
+    skipRekor: true,
+    fetchImpl: badDigestSite.fetchImpl,
+    knownSiteKeys: badDigestSite.pinnedKeyset,
+  });
+  assert.equal(badDigestRes.ok, false);
+  const badDigestAssets = badDigestRes.checks.find((c) => c.name.includes("Page asset statement"));
+  assert.equal(badDigestAssets?.ok, true, "online /assets.json check still passed under valid assets keys");
+  const badDigestRel = badDigestRes.checks.find((c) => c.name.includes("/release.json"));
+  assert.equal(badDigestRel?.ok, false);
+  assert.equal(badDigestRel?.detail, RELEASE_MISMATCH_ERROR);
+
+  // 4. Mismatched files.count fails with exact message even when files.digest matches.
+  for (const badCount of [2, 0, "1", null]) {
+    const badCountSite = await buildMockV3Site({
+      includeRelease: true,
+      releaseOverrides: { count: badCount },
+    });
+    const badCountRes = await verifySite(badCountSite.origin, {
+      skipRekor: true,
+      fetchImpl: badCountSite.fetchImpl,
+      knownSiteKeys: badCountSite.pinnedKeyset,
+    });
+    assert.equal(badCountRes.ok, false);
+    const badCountRel = badCountRes.checks.find((c) => c.name.includes("/release.json"));
+    assert.equal(badCountRel?.ok, false);
+    assert.equal(badCountRel?.detail, RELEASE_MISMATCH_ERROR);
+  }
+
+  // 5. Serving a tampered /release.json whose JSON matches /assets.json but whose bytes differ from the signed manifest fails closed.
+  const tamperedWireSite = await buildMockV3Site({
+    includeRelease: true,
+    releaseOverrides: {
+      digest: "aa".repeat(32),
+      servedBody: JSON.stringify(
+        {
+          v: 1,
+          issuer: "did:web:example.test",
+          files: { count: 1, digest: goodSite.assets.digest },
+        },
+        null,
+        2
+      ),
+    },
+  });
+  // Align servedBody digest to tamperedWireSite's own assets digest so JSON would look valid if manifest match were ignored:
+  const matchingTamperedBody = JSON.stringify({
+    v: 1,
+    issuer: "did:web:example.test",
+    files: { count: 1, digest: tamperedWireSite.assets.digest },
+  });
+  const tamperedWireSite2 = await buildMockV3Site({
+    includeRelease: true,
+    releaseOverrides: {
+      digest: "aa".repeat(32),
+      servedBody: matchingTamperedBody,
+    },
+  });
+  // Recompute with exact digest for tamperedWireSite2 (same index.html -> same assets digest):
+  assert.equal(tamperedWireSite2.assets.digest, tamperedWireSite.assets.digest);
+  const tamperedWireRes = await verifySite(tamperedWireSite2.origin, {
+    skipRekor: true,
+    fetchImpl: tamperedWireSite2.fetchImpl,
+    knownSiteKeys: tamperedWireSite2.pinnedKeyset,
+  });
+  assert.equal(tamperedWireRes.ok, false);
+  const tamperedWireRel = tamperedWireRes.checks.find((c) => c.name.includes("/release.json"));
+  assert.equal(tamperedWireRel?.ok, false);
+  assert.equal(tamperedWireRel?.detail, RELEASE_MISMATCH_ERROR);
+
+  // 6. Malformed /release.json or wrong issuer fails with exact message.
+  for (const overrides of [{ rawBody: "not json" }, { files: null }, { issuer: "did:web:other.test" }]) {
+    const badDocSite = await buildMockV3Site({ includeRelease: true, releaseOverrides: overrides });
+    const badDocRes = await verifySite(badDocSite.origin, {
+      skipRekor: true,
+      fetchImpl: badDocSite.fetchImpl,
+      knownSiteKeys: badDocSite.pinnedKeyset,
+    });
+    assert.equal(badDocRes.ok, false);
+    const badDocRel = badDocRes.checks.find((c) => c.name.includes("/release.json"));
+    assert.equal(badDocRel?.ok, false);
+    assert.equal(badDocRel?.detail, RELEASE_MISMATCH_ERROR);
+  }
+
+  // 7. End-to-end CLI check: mismatched /release.json prints exact message and exits 1; missing /release.json prints plain note and exits 0.
+  const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), "..", "bin", "candlefish-sounding.mjs");
+  for (const scenario of ["mismatch", "missing"]) {
+    const server = createServer();
+    await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    const { port } = server.address();
+    const localOrigin = `http://127.0.0.1:${port}`;
+    const localSite = await buildMockV3Site(
+      scenario === "mismatch"
+        ? { origin: localOrigin, includeRelease: true, releaseOverrides: { digest: "00".repeat(32) } }
+        : { origin: localOrigin, includeRelease: false }
+    );
+    server.on("request", async (req, res) => {
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const body = chunks.length ? Buffer.concat(chunks).toString("utf8") : undefined;
+      const response = await localSite.fetchImpl(`${localOrigin}${req.url}`, { method: req.method, body });
+      const headers = {};
+      response.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+      res.writeHead(response.status, headers);
+      res.end(Buffer.from(await response.arrayBuffer()));
+    });
+    try {
+      if (scenario === "mismatch") {
+        let failed = null;
+        try {
+          await execFileAsync(process.execPath, [cliPath, "verify", localOrigin, "--skip-dns", "--skip-rekor"]);
+        } catch (err) {
+          failed = err;
+        }
+        assert.ok(failed, "CLI must exit non-zero on /release.json mismatch");
+        assert.equal(failed.code, 1);
+        assert.ok(
+          failed.stdout.includes(`FAIL Offline release binding (/release.json matches /assets.json): ${RELEASE_MISMATCH_ERROR}`),
+          `Unexpected stdout:\n${failed.stdout}`
+        );
+      } else {
+        const { stdout } = await execFileAsync(process.execPath, [
+          cliPath,
+          "verify",
+          localOrigin,
+          "--skip-dns",
+          "--skip-rekor",
+        ]);
+        assert.ok(stdout.includes(`note ${NO_RELEASE_DOCUMENT_NOTE}`), `Expected plain missing-release note:\n${stdout}`);
+        assert.ok(
+          stdout.includes(`note ${unknownSiteKeysNote("127.0.0.1")}`),
+          `Expected plain unknown-host note:\n${stdout}`
+        );
+      }
+    } finally {
+      await new Promise((resolveClose) => server.close(resolveClose));
+    }
+  }
+});
+
+test("built-in 9 key IDs for candlefish.ai reject live key swaps (even with matching DNS) and note unknown hosts", async () => {
+  if (!isNativeMlDsa65Supported()) return;
+
+  // 1. Sanity-check the 9 built-in key IDs carried for candlefish.ai.
+  const cf = KNOWN_SITE_KEYS["candlefish.ai"];
+  assert.ok(cf);
+  const allKids = [...Object.values(cf.ed25519), ...Object.values(cf.ml_dsa_65)];
+  assert.equal(allKids.length, 9);
+  assert.equal(new Set(allKids).size, 9);
+  for (const kid of allKids) assert.match(kid, /^[A-Za-z0-9_-]{43}$/);
+
+  // 2. Full Cloudflare account takeover simulation on https://candlefish.ai:
+  //    fresh attacker keys across JWKS, DID, facts, both DNSSEC DoH resolvers, manifest, release, assets, anchor, and log.
+  for (const variantOrigin of ["https://candlefish.ai", "https://CANDLEFISH.AI", "https://candlefish.ai."]) {
+    const takeover = await buildMockV3Site({ origin: variantOrigin, includeRelease: true });
+    const res = await verifySite(variantOrigin, { skipRekor: true, fetchImpl: takeover.fetchImpl });
+    assert.equal(res.ok, false, `${variantOrigin} must fail when live keys differ from built-in pins`);
+    const pinCheck = res.checks.find((c) => c.name.includes("Pinned keys built into this tool for candlefish.ai"));
+    assert.equal(pinCheck?.ok, false);
+    assert.equal(pinCheck?.detail, UNKNOWN_KEYS_ERROR);
+    // Every other check passed (proving DNS + site agreement alone would have been fooled without built-in pins):
+    const otherFailures = res.checks.filter((c) => !c.ok && c !== pinCheck);
+    assert.deepEqual(otherFailures, [], `Only pinned keys check should fail for ${variantOrigin}`);
+
+    // Must still fail even with --skip-dns:
+    const skipDnsRes = await verifySite(variantOrigin, { skipDns: true, skipRekor: true, fetchImpl: takeover.fetchImpl });
+    assert.equal(skipDnsRes.ok, false);
+    assert.equal(
+      skipDnsRes.checks.find((c) => c.name.includes("Pinned keys built into this tool"))?.detail,
+      UNKNOWN_KEYS_ERROR
+    );
+  }
+
+  // 3. Changing any single one of the 9 key IDs (5 Ed25519 or 4 ML-DSA-65) fails with UNKNOWN_KEYS_ERROR.
+  const site = await buildMockV3Site({ origin: "https://example.test", includeRelease: true });
+  const parsed = resolveSiteKeyset(site.jwks, site.facts);
+  const passAll = checkPinnedSiteKeys("example.test", {
+    v3: parsed.v3,
+    jwks: site.jwks,
+    edByRole: parsed.edByRole,
+    pqByRole: parsed.pqByRole,
+    knownSiteKeys: site.pinnedKeyset,
+  });
+  assert.equal(passAll.known, true);
+  assert.equal(passAll.ok, true);
+
+  for (const role of ["manifest", "online", "log", "assets", "challenge"]) {
+    const mutatedPins = {
+      "example.test": {
+        ed25519: { ...site.pinnedKeyset["example.test"].ed25519, [role]: "X".repeat(43) },
+        ml_dsa_65: { ...site.pinnedKeyset["example.test"].ml_dsa_65 },
+      },
+    };
+    const r = checkPinnedSiteKeys("example.test", {
+      v3: parsed.v3,
+      jwks: site.jwks,
+      edByRole: parsed.edByRole,
+      pqByRole: parsed.pqByRole,
+      knownSiteKeys: mutatedPins,
+    });
+    assert.equal(r.ok, false, `changing Ed25519 ${role} must fail`);
+    assert.equal(r.detail, UNKNOWN_KEYS_ERROR);
+  }
+  for (const role of ["manifest", "online", "log", "assets"]) {
+    const mutatedPins = {
+      "example.test": {
+        ed25519: { ...site.pinnedKeyset["example.test"].ed25519 },
+        ml_dsa_65: { ...site.pinnedKeyset["example.test"].ml_dsa_65, [role]: "Y".repeat(43) },
+      },
+    };
+    const r = checkPinnedSiteKeys("example.test", {
+      v3: parsed.v3,
+      jwks: site.jwks,
+      edByRole: parsed.edByRole,
+      pqByRole: parsed.pqByRole,
+      knownSiteKeys: mutatedPins,
+    });
+    assert.equal(r.ok, false, `changing ML-DSA-65 ${role} must fail`);
+    assert.equal(r.detail, UNKNOWN_KEYS_ERROR);
+  }
+
+  // 4. Swapping two roles, adding an extra key to jwks.keys, or downgrading from cf-sig-v3 all fail.
+  const swappedEd = { ...parsed.edByRole, manifest: parsed.edByRole.online, online: parsed.edByRole.manifest };
+  assert.equal(
+    checkPinnedSiteKeys("example.test", {
+      v3: parsed.v3,
+      jwks: site.jwks,
+      edByRole: swappedEd,
+      pqByRole: parsed.pqByRole,
+      knownSiteKeys: site.pinnedKeyset,
+    }).detail,
+    UNKNOWN_KEYS_ERROR
+  );
+  assert.equal(
+    checkPinnedSiteKeys("example.test", {
+      v3: parsed.v3,
+      jwks: { ...site.jwks, keys: [...site.jwks.keys, site.jwks.keys[0]] },
+      edByRole: parsed.edByRole,
+      pqByRole: parsed.pqByRole,
+      knownSiteKeys: site.pinnedKeyset,
+    }).detail,
+    UNKNOWN_KEYS_ERROR
+  );
+  assert.equal(
+    checkPinnedSiteKeys("example.test", {
+      v3: false,
+      jwks: site.jwks,
+      edByRole: parsed.edByRole,
+      pqByRole: parsed.pqByRole,
+      knownSiteKeys: site.pinnedKeyset,
+    }).detail,
+    UNKNOWN_KEYS_ERROR
+  );
+
+  // 5. Any other site (not in KNOWN_SITE_KEYS) notes that it knows no keys for it and goes on as today.
+  const otherRes = await verifySite(site.origin, { skipRekor: true, fetchImpl: site.fetchImpl });
+  assert.equal(otherRes.ok, true, JSON.stringify(otherRes.checks.filter((c) => !c.ok), null, 2));
+  assert.deepEqual(otherRes.notes, [unknownSiteKeysNote("example.test")]);
+  assert.equal(
+    otherRes.checks.some((c) => c.name.includes("Pinned keys built into this tool")),
+    false
+  );
+});
+
+test("CLI check-cert verifies valid cf-sig-v3 certificate pair and rejects missing --pq", async () => {
+  if (!isNativeMlDsa65Supported()) return;
+  const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), "..", "bin", "candlefish-sounding.mjs");
+  const server = createServer();
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  const localOrigin = `http://127.0.0.1:${port}`;
+  const localSite = await buildMockV3Site({ origin: localOrigin, includeRelease: true });
+
+  const solverKp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const solverRaw = new Uint8Array(await crypto.subtle.exportKey("raw", solverKp.publicKey));
+  const solverX = b64urlEncode(solverRaw);
+  const solverJkt = ed25519JwkThumbprintFromRaw(solverRaw);
+  const now = Math.floor(Date.now() / 1000);
+  const certClaims = {
+    v: 1,
+    iss: `did:web:127.0.0.1`,
+    iat: now,
+    exp: now + 3600,
+    jti: "cert-test-1",
+    cnf: { jkt: solverJkt, jwk: { kty: "OKP", crv: "Ed25519", x: solverX } },
+    sig: { policy: SIG_POLICY_V3, kids: [localSite.ed.online.kid, localSite.pq.online.kid] },
+  };
+  const payloadB64 = b64urlEncode(utf8Bytes(canonicalJson(certClaims)));
+  const edHdr = makeProtectedHeaderB64u("cf-sounding+jwt", localSite.ed.online.kid);
+  const edSig = new Uint8Array(
+    await crypto.subtle.sign("Ed25519", localSite.ed.online.kp.privateKey, utf8Bytes(`${edHdr}.${payloadB64}`))
+  );
+  const cert = `${edHdr}.${payloadB64}.${b64urlEncode(edSig)}`;
+  const pqHdr = makePqProtectedHeaderB64u("cf-sounding+jwt", localSite.pq.online.kid);
+  const pqSig = nodeSign(null, Buffer.from(`${pqHdr}.${payloadB64}`, "utf8"), localSite.pq.online.kp.privateKey);
+  const certPq = `${pqHdr}.${payloadB64}.${b64urlEncode(pqSig)}`;
+
+  server.on("request", async (req, res) => {
+    const response = await localSite.fetchImpl(`${localOrigin}${req.url}`, { method: req.method });
+    const headers = {};
+    response.headers.forEach((v, k) => {
+      headers[k] = v;
+    });
+    res.writeHead(response.status, headers);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  try {
+    const { stdout } = await execFileAsync(process.execPath, [
+      cliPath,
+      "check-cert",
+      cert,
+      "--pq",
+      certPq,
+      localOrigin,
+    ]);
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.policy, SIG_POLICY_V3);
+    assert.equal(parsed.pqVerifiedMath, true);
+    assert.equal(parsed.claims.jti, "cert-test-1");
+
+    let missingPqErr = null;
+    try {
+      await execFileAsync(process.execPath, [cliPath, "check-cert", cert, localOrigin]);
+    } catch (err) {
+      missingPqErr = err;
+    }
+    assert.ok(missingPqErr);
+    assert.equal(missingPqErr.code, 1);
+    assert.match(missingPqErr.stderr, /second_signature_required/);
+  } finally {
+    await new Promise((resolveClose) => server.close(resolveClose));
+  }
 });
