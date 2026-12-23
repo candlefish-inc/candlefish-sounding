@@ -1,6 +1,6 @@
 {
   "name": "candlefish-sounding",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Zero-dependency CLI to independently verify candlefish.ai 5-role Ed25519 + independent FIPS-204 ML-DSA-65 keys, DNSSEC pins, signed Merkle manifest, Sigstore Rekor anchors, Sounding log, and Sounding v2.",
   "type": "module",
   "license": "MIT",
