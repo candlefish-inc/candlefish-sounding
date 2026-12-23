@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import {
   b64Encode,
   b64urlEncode,
@@ -1588,6 +1589,51 @@ test("a document that is not JSON, lacks a field or never ends is one failed che
       fetchImpl: (url, init) => (String(url).endsWith("/mcp") ? new Response(body, { status: 200 }) : site.fetchImpl(url, init)),
     });
     assert.deepEqual([res.ok, res.checks.at(-1).detail], [false, said]);
+  }
+});
+
+test("a gzipped document names the digest of the bytes inside, and that is the one compared", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+  const field = (bytes) => `sha-256=:${createHash("sha256").update(bytes).digest("base64")}:`;
+  // What fetch hands on of a gzipped answer: the bytes inside, and the headers as they were sent.
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "Content-Encoding": "gzip" });
+    res.end(gzipSync("the bytes inside"));
+  });
+  await new Promise((up) => server.listen(0, "127.0.0.1", up));
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/`);
+    assert.deepEqual([await res.text(), res.headers.get("content-encoding")], ["the bytes inside", "gzip"]);
+  } finally {
+    await new Promise((closed) => server.close(closed));
+  }
+
+  const site = await buildMockV3Site();
+  const run = (headersOf) =>
+    verifySite(site.origin, {
+      skipRekor: true,
+      knownSiteKeys: site.pinnedKeyset,
+      fetchImpl: changed(site, {
+        "/facts.json": (text) =>
+          new Response(text, {
+            status: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8", ETag: `W/"${createHash("sha256").update(text).digest("hex")}"`, ...headersOf(text) },
+          }),
+      }),
+    });
+  for (const [said, headersOf, ok] of [
+    ["gzipped, with both", (text) => ({ "Content-Encoding": "gzip", "Repr-Digest": field(gzipSync(text)), "Unencoded-Digest": field(text) }), true],
+    ["plain, with both", (text) => ({ "Repr-Digest": field(text), "Unencoded-Digest": field(text) }), true],
+    ["plain, as before", (text) => ({ "Repr-Digest": field(text) }), true],
+    ["gzipped, and only the gzipped bytes named", (text) => ({ "Content-Encoding": "gzip", "Repr-Digest": field(gzipSync(text)) }), false],
+    ["gzipped, and the two exchanged", (text) => ({ "Content-Encoding": "gzip", "Repr-Digest": field(text), "Unencoded-Digest": field(gzipSync(text)) }), false],
+    ["plain, and the two differ", (text) => ({ "Repr-Digest": field(text), "Unencoded-Digest": field(`${text} `) }), false],
+    ["plain, and the second is empty", (text) => ({ "Repr-Digest": field(text), "Unencoded-Digest": "" }), false],
+    ["neither", () => ({}), false],
+  ]) {
+    const res = await run(headersOf);
+    assert.equal(res.checks.find((c) => c.name.startsWith("All manifest documents match")).ok, ok, said);
+    assert.equal(res.ok, ok, said);
   }
 });
 
