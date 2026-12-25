@@ -1634,7 +1634,7 @@ test("a document that is not JSON, lacks a field or never ends is one failed che
     knownSiteKeys: site.pinnedKeyset,
     fetchImpl: (url, init) => (String(url).startsWith("https://dns.google/") ? endless() : site.fetchImpl(url, init)),
   });
-  assert.match(dns.checks.find((c) => c.name.startsWith("DNSSEC validation")).detail, /Google: invalid JSON response/);
+  assert.match(dns.checks.find((c) => c.name.startsWith("DNSSEC validation")).detail, /Google: https:\/\/dns\.google\/resolve\?\S+ is longer than the 262144 bytes it may have/);
   assert.ok(pieces < 4, `${pieces} pieces of a megabyte`);
   // A page file that goes on after its listed length is not that file.
   const longer = await run({ "/index.html": (text) => `${text}<script>1</script>` });

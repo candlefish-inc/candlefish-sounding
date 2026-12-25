@@ -229,6 +229,35 @@ nativeTest('third-signature heads require canonical JSON, exact schema and a mat
   assert.equal(verifyManifestSlh({ ...manifest, history: ['different'] }, jwks).error, 'invalid_history_hash');
 });
 
+nativeTest('every SLH-enabled policy requires and binds the complete history', () => {
+  const history = ['earlier signed head', 'later signed head'];
+  for (const policy of [undefined, 'cf-sig-v2', 'cf-sig-v3']) {
+    const claims = {
+      ...baseClaims,
+      history_sha256: b64urlEncode(sha256(bytes(canonicalJson(history)))),
+      sig_slh: { alg: SLH_ALG, kid },
+      ...(policy ? { sig: { policy, kids: [kid, kid] } } : {}),
+    };
+    const signedHead = (claims) => {
+      const p = b64urlEncode(bytes(canonicalJson(claims)));
+      return {
+        ...head(p), history: [...history], sth_slh: token(header, p),
+        ...(policy ? { sth_pq: `${makeProtectedHeaderB64u('cf-sth+jwt', kid, 'ML-DSA-65')}.${p}.${b64urlEncode(Buffer.alloc(3309))}` } : {}),
+      };
+    };
+    const valid = signedHead(claims);
+    assert.equal(verifyManifestSlh(valid, jwks).ok, true, policy ?? 'no sig policy');
+    for (const changed of [[], history.slice(0, 1), [...history].reverse(), ['changed', history[1]]]) {
+      assert.equal(verifyManifestSlh({ ...valid, history: changed }, jwks).error, 'invalid_history_hash');
+    }
+    for (const value of [undefined, null, '', 'not-a-hash', b64urlEncode(Buffer.alloc(32))]) {
+      const invalid = { ...claims, history_sha256: value };
+      if (value === undefined) delete invalid.history_sha256;
+      assert.equal(verifyManifestSlh(signedHead(invalid), jwks).error, 'invalid_history_hash');
+    }
+  }
+});
+
 const liveFixture = JSON.parse(readFileSync(new URL('./fixtures/live-two-signature-manifest.json', import.meta.url), 'utf8'));
 const liveManifest = JSON.parse(liveFixture.manifest_text);
 const liveJwks = JSON.parse(liveFixture.jwks_text);

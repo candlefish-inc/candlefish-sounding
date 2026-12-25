@@ -58,6 +58,19 @@ test('strict raw JSON rejects duplicates, invalid Unicode, depth and size before
   }
 });
 
+test('oversized DoH responses preserve the resolver URL and byte limit diagnostic', async () => {
+  let pieces = 0;
+  const google = { name: 'Google', url: 'https://dns.google/resolve?name={name}&type=TXT' };
+  const result = await queryDohTxt(name, google, async () => new Response(new ReadableStream({
+    pull(controller) { pieces++; controller.enqueue(new Uint8Array(1 << 20).fill(32)); },
+  })));
+  assert.equal(result.ok, false);
+  assert.equal(result.reachable, false);
+  assert.equal(result.error, `https://dns.google/resolve?name=${name}&type=TXT is longer than the 262144 bytes it may have`);
+  assert.match(`${result.name}: ${result.error}`, /Google: https:\/\/dns\.google\/resolve\?\S+ is longer than the 262144 bytes it may have/);
+  assert.ok(pieces < 4, `${pieces} pieces of a megabyte`);
+});
+
 test('SLH facts, inventory 10 and DID role exclusion are independent checks', () => {
   const jwks = { slh_keys: [{ kid }] };
   const docs = {
