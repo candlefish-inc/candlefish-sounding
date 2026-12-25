@@ -13,7 +13,7 @@ Zero-dependency Node.js CLI for independently verifying [`candlefish.ai`](https:
 
 ## Quick start
 
-Requires Node.js 24.7 or newer with OpenSSL 3.5 or newer (zero third-party runtime dependencies). Every FIPS-204 ML-DSA-65 and FIPS-205 SLH-DSA-SHA2-128s signature is verified mathematically through native `node:crypto`. No answer is read past a limit, and a document that is not JSON or lacks a field fails with its name and the field. Older Node.js builds without ML-DSA-65 support fail closed and state why rather than passing on structure alone.
+Requires Node.js 24.7 or newer with OpenSSL 3.5 or newer (zero third-party runtime dependencies). The `verify` command checks FIPS-204 ML-DSA-65 and FIPS-205 SLH-DSA-SHA2-128s signatures mathematically through native `node:crypto`. No answer is read past a limit, and a document that is not JSON or lacks a field fails with its name and the field. Older Node.js builds without ML-DSA-65 support fail closed and state why rather than passing on structure alone.
 
 This tool carries the nine signing key IDs of `candlefish.ai` inside its own source. If the live keys on `candlefish.ai` differ, verification fails so changing both the site and its DNS inside one account is caught. For any other host, the tool notes that it knows no keys for that host and checks against the site's keys and DNS.
 
