@@ -1,7 +1,7 @@
 {
   "name": "candlefish-sounding",
   "version": "0.4.0",
-  "description": "Zero-dependency CLI to independently verify candlefish.ai 5-role Ed25519 + independent FIPS-204 ML-DSA-65 keys, FIPS-205 SLH-DSA-SHA2-128s manifest signatures, DNSSEC pins, signed Merkle manifest, Sigstore Rekor anchors, Sounding log, and Sounding v2.",
+  "description": "Zero-dependency CLI using native Node crypto to independently verify candlefish.ai 5-role Ed25519 + independent FIPS-204 ML-DSA-65 keys, FIPS-205 SLH-DSA-SHA2-128s manifest signatures, DNSSEC pins, signed Merkle manifest, Sigstore Rekor anchors, Sounding log, and Sounding v2.",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -18,7 +18,7 @@
     "verify:live": "node bin/candlefish-sounding.mjs verify https://candlefish.ai"
   },
   "engines": {
-    "node": ">=24.7.0"
+    "node": ">=24.22.1"
   },
   "keywords": [
     "candlefish",

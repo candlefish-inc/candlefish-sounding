@@ -31,6 +31,7 @@ import {
   pqRawToSpkiPem,
   sha256,
   sha256Hex,
+  slhJwkThumbprintFromRaw,
   SIG_POLICY_V3,
   utf8Bytes,
   verifyDssePq,
@@ -69,6 +70,8 @@ import {
   unknownSiteKeysNote,
   verifySite,
 } from "../lib/verify.mjs";
+
+import { nativeSlhTestKeys } from "./fixtures/native-slh.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -563,11 +566,15 @@ async function buildMockV3Site({
     assets: makePqRole(),
   };
 
-  const slhKeys = generateKeyPairSync("slh-dsa-sha2-128s");
-  const slhPubRaw = Buffer.from(slhKeys.publicKey.export({ format: "jwk" }).pub, "base64url");
-  const slhPub = b64urlEncode(slhPubRaw);
-  const slhKid = b64urlEncode(sha256(utf8Bytes(`{"alg":"SLH-DSA-SHA2-128s","kty":"AKP","pub":${JSON.stringify(slhPub)}}`)));
-  const slhJwk = { kty: "AKP", alg: "SLH-DSA-SHA2-128s", pub: slhPub, kid: slhKid, use: "sig" };
+  const needsSlh = includeThirdSignature || includeThirdKeyInPayload || includeSlhKeysInJwks || includeSlhKeyInFacts || includeCf3SlhDns;
+  const needsSlhSignature = includeThirdSignature && thirdSignatureValue === undefined;
+  const slhKeys = needsSlhSignature ? nativeSlhTestKeys() : null;
+  if (needsSlhSignature && !slhKeys) throw new Error("SLH test requires native key generation and JWK export/import");
+  // Metadata-only negative cases do not need a generated key or signature.
+  const slhPubRaw = needsSlh ? slhKeys?.raw ?? Buffer.alloc(32) : null;
+  const slhPub = slhPubRaw ? b64urlEncode(slhPubRaw) : null;
+  const slhKid = slhPubRaw ? slhJwkThumbprintFromRaw(slhPubRaw) : null;
+  const slhJwk = needsSlh ? { kty: "AKP", alg: "SLH-DSA-SHA2-128s", pub: slhPub, kid: slhKid, use: "sig" } : null;
 
   async function signHybrid(typ, edRole, pqRole, claimsObj) {
     const payloadB64 = b64urlEncode(utf8Bytes(canonicalJson(claimsObj)));
@@ -700,17 +707,20 @@ async function buildMockV3Site({
     root: manifestRoot,
     size: manifestEntries.length,
     iat: headTime(now),
-    history_sha256: b64urlEncode(sha256(utf8Bytes(canonicalJson(history)))),
+    ...(needsSlh ? { history_sha256: b64urlEncode(sha256(utf8Bytes(canonicalJson(history)))) } : {}),
     sig: { policy: SIG_POLICY_V3, kids: [ed.manifest.kid, pq.manifest.kid] },
     ...(includeThirdKeyInPayload ? { sig_slh: { alg: "SLH-DSA-SHA2-128s", kid: slhKid } } : {}),
   };
   const sthSigned = await signHybrid("cf-sth+jwt", ed.manifest, pq.manifest, sthClaims);
-  const slhHdr = makeProtectedHeaderB64u("cf-sth+jwt", slhKid, "SLH-DSA-SHA2-128s");
-  const defaultSthSlh = `${slhHdr}.${sthSigned.payloadB64}.${b64urlEncode(nodeSign(null, Buffer.from(`${slhHdr}.${sthSigned.payloadB64}`), slhKeys.privateKey))}`;
+  let defaultSthSlh;
+  if (needsSlhSignature) {
+    const slhHdr = makeProtectedHeaderB64u("cf-sth+jwt", slhKid, "SLH-DSA-SHA2-128s");
+    defaultSthSlh = `${slhHdr}.${sthSigned.payloadB64}.${b64urlEncode(nodeSign(null, Buffer.from(`${slhHdr}.${sthSigned.payloadB64}`), slhKeys.privateKey))}`;
+  }
   const manifest = {
     v: 1,
     issuer: did,
-    iat: headTime(now),
+    iat: needsSlh ? headTime(now) : now,
     size: manifestEntries.length,
     root: manifestRoot,
     entries: manifestEntries,
@@ -1062,6 +1072,50 @@ test("parseDohTxtData and parseDnsPins handle quoting, split TXT strings, v=cf3-
   assert.deepEqual(bad.malformed, ["v=cf3-slh"]);
 });
 
+test("resolveDnssecPins accepts equivalent quoted and unquoted resolver answers", async () => {
+  const name = "_candlefish-keys.example.test";
+  const pin = (n) => b64urlEncode(Buffer.alloc(32, n));
+  const records = [
+    `v=cf1; manifest=${pin(1)}; online=${pin(2)}`,
+    `v=cf2-pq; manifest_pq=${pin(3)}; online_pq=${pin(4)}; log_pq=${pin(5)}; assets_pq=${pin(6)}`,
+    `v=cf2-roles; log=${pin(7)}; assets=${pin(8)}; challenge=${pin(9)}`,
+    `v=cf3-slh; manifest_slh=${pin(10)}`,
+  ];
+  for (const split of [false, true]) {
+    const fetchImpl = async (url) => {
+      const quoted = new URL(url).hostname === "cloudflare-dns.com";
+      return Response.json({
+        Status: 0, AD: true, CD: false,
+        Answer: records.map((record) => ({
+          name: quoted ? name : `${name}.`, type: 16,
+          data: quoted ? (split ? `"${record.slice(0, 25)}" "${record.slice(25)}"` : `"${record}"`) : record,
+        })),
+      });
+    };
+    const result = await resolveDnssecPins(name, { fetchImpl });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.pins.cf3Slh.manifest_slh, pin(10));
+    for (const response of result.results) assert.deepEqual(response.txtRecords, records);
+  }
+});
+
+test("resolveDnssecPins reports disagreement between different valid canonical pins", async () => {
+  const name = "_candlefish-keys.example.test";
+  const pin = (n) => b64urlEncode(Buffer.alloc(32, n));
+  const fetchImpl = async (url) => Response.json({
+    Status: 0, AD: true, CD: false,
+    Answer: [{ name, type: 16, data: `v=cf1; manifest=${pin(new URL(url).hostname === "cloudflare-dns.com" ? 1 : 2)}; online=${pin(3)}` }],
+  });
+  const result = await resolveDnssecPins(name, { fetchImpl });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /disagreed/);
+  assert.equal(result.results.length, 2);
+  for (const response of result.results) {
+    assert.equal(response.ok, true);
+    assert.deepEqual(response.pins.malformed, []);
+  }
+});
+
 test("a second signature never passes on its shape alone, on any Node.js", () => {
   const pub = new Uint8Array(1952);
   const header = makePqProtectedHeaderB64u("cf-sth+jwt", pqJwkThumbprintFromRaw(pub));
@@ -1173,14 +1227,15 @@ test("verifySite checks DNSSEC AD=true across two resolvers and reports unsigned
     /Could not check DNSSEC from two resolvers.*Cloudflare: HTTP 503/i
   );
 
-  // Resolver disagreement (both AD=true with different pins) fails:
+  // Resolver disagreement uses different, canonically encoded pins on both resolvers.
+  const differentPin = (n) => b64urlEncode(Buffer.alloc(32, n));
   const disagreeSite = await buildMockV3Site({
     dnsOverrides: {
       google: {
         txtRecords: [
-          `v=cf1; manifest=${"A".repeat(43)}; online=${"B".repeat(42) + "A"}`,
-          `v=cf2-pq; manifest_pq=${"C".repeat(43)}; online_pq=${"D".repeat(43)}; log_pq=${"E".repeat(43)}; assets_pq=${"F".repeat(43)}`,
-          `v=cf2-roles; log=${"G".repeat(43)}; assets=${"H".repeat(43)}; challenge=${"I".repeat(43)}`,
+          `v=cf1; manifest=${differentPin(1)}; online=${differentPin(9)}`,
+          `v=cf2-pq; manifest_pq=${differentPin(2)}; online_pq=${differentPin(3)}; log_pq=${differentPin(4)}; assets_pq=${differentPin(5)}`,
+          `v=cf2-roles; log=${differentPin(6)}; assets=${differentPin(7)}; challenge=${differentPin(8)}`,
         ],
       },
     },
@@ -1203,6 +1258,7 @@ test("verifySite checks DNSSEC AD=true across two resolvers and reports unsigned
 
 test("verifySite and CLI verify a manifest carrying a third signature (sth_slh), and reject stripped or malformed sth_slh", async (t) => {
   if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+  if (!nativeSlhTestKeys()) return t.skip("this Node.js lacks SLH-DSA key generation or JWK export/import");
 
   // Full three-signature release shape: sth_slh, third key in payload beside sig, slh_keys in JWKS, SLH key in facts, and v=cf3-slh in DNS.
   const threeSigFull = await buildMockV3Site({
@@ -1219,6 +1275,7 @@ test("verifySite and CLI verify a manifest carrying a third signature (sth_slh),
   });
   assert.equal(fullRes.ok, true, JSON.stringify(fullRes.checks.filter((c) => !c.ok), null, 2));
   assert.deepEqual(fullRes.notes, []);
+  assert.match(fullRes.checks.find((c) => c.name.startsWith("Cryptographic inventory"))?.name || "", /#10 or later/);
 
   // Staged rollout: sth_slh present before DNS publishes v=cf3-slh.
   const threeSigPreDns = await buildMockV3Site({

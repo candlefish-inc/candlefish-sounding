@@ -4,7 +4,7 @@
   <a href="https://candlefish.ai"><img src="https://img.shields.io/badge/site-candlefish.ai-3468B2?style=flat-square&labelColor=0F151B&color=3468B2" alt="candlefish.ai" /></a>
   <a href="https://mcptry.com/servers/ai.candlefish/public"><img src="https://mcptry.com/badge/ai.candlefish/public" alt="mcptry" /></a>
   <a href="https://registry.modelcontextprotocol.io/v0.1/servers/ai.candlefish%2Fpublic/versions/latest"><img src="https://img.shields.io/badge/MCP_Registry-ai.candlefish%2Fpublic-3468B2?style=flat-square&labelColor=0F151B&color=3468B2" alt="Official MCP Registry" /></a>
-  <img src="https://img.shields.io/badge/node-%3E%3D24.7-3468B2?style=flat-square&labelColor=0F151B&color=3468B2" alt="Node 24.7+ (native FIPS-204 ML-DSA-65)" />
+  <img src="https://img.shields.io/badge/node-%3E%3D24.22.1-3468B2?style=flat-square&labelColor=0F151B&color=3468B2" alt="Node 24.22.1+ (native ML-DSA-65 and SLH-DSA-SHA2-128s)" />
   <img src="https://img.shields.io/badge/dependencies-0-3468B2?style=flat-square&labelColor=0F151B&color=566370" alt="Zero runtime dependencies" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-3468B2?style=flat-square&labelColor=0F151B&color=566370" alt="MIT License" /></a>
 </p>
@@ -13,13 +13,15 @@ Zero-dependency Node.js CLI for independently verifying [`candlefish.ai`](https:
 
 ## Quick start
 
-Requires Node.js 24.7 or newer with OpenSSL 3.5 or newer (zero third-party runtime dependencies). The `verify` command checks FIPS-204 ML-DSA-65 and FIPS-205 SLH-DSA-SHA2-128s signatures mathematically through native `node:crypto`. No answer is read past a limit, and a document that is not JSON or lacks a field fails with its name and the field. Older Node.js builds without ML-DSA-65 support fail closed and state why rather than passing on structure alone.
+Requires Node.js 24.22.1 or newer with native ML-DSA-65 and SLH-DSA-SHA2-128s support, including AKP JWK import (zero third-party runtime dependencies). The minimum tested build uses OpenSSL 3.5.9. The `verify` command checks FIPS-204 ML-DSA-65 and FIPS-205 SLH-DSA-SHA2-128s signatures through native `node:crypto`; it does not bundle a pure-JavaScript SLH implementation. No answer is read past a limit, and a document that is not JSON or lacks a field fails with its name and the field. A build missing a required algorithm fails closed and states why rather than passing on structure alone.
 
 This tool carries the nine signing key IDs of `candlefish.ai` inside its own source. If the live keys on `candlefish.ai` differ, verification fails so changing both the site and its DNS inside one account is caught. For any other host, the tool notes that it knows no keys for that host and checks against the site's keys and DNS.
 
 When `/manifest.json` lists `/release.json`, its `files.digest` and `files.count` must match `/assets.json`, binding the served page files to the offline manifest keys. `candlefish.ai` has signed it since December 23, 2026, so there a list without it fails: otherwise somebody could put an older signed list back, and nothing would tell. Any other site without it passes with a plain note.
 
 If a manifest carries a third signature (`sth_slh`), this version checks it with native Node crypto in pure mode and an empty context. The signed `sig_slh` claim and the `v=cf3-slh` DNS record each require it independently. Missing or invalid signatures fail. The native path was tested with Node 24.22.1 and OpenSSL 3.5.9; a build without SLH-DSA support fails closed when it is required.
+
+Publishing `slh_keys` also requires the third signature and cryptography inventory revision 10 or later, including `slh-dsa-sha2-128s@1`. Manifests with a third signature or requirement must bind their history with `history_sha256`, use the defined member lists and match the outer `iat` to the signed head. These additional rules do not apply to a two-signature manifest with no third-signature declaration, key, signature or DNS requirement. DNS key fields use their defined names and values, accept ASCII spaces around separators, and may appear in any order after the version field; Unicode whitespace is rejected.
 
 ```bash
 git clone https://github.com/candlefish-inc/candlefish-sounding.git

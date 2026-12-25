@@ -5,23 +5,42 @@ import test from 'node:test';
 import {
   SLH_ALG, b64urlEncode, canonicalJson, makeProtectedHeaderB64u,
   slhJwkThumbprintFromRaw, slhPublicBytesFromJwk, verifyManifestSlh, sha256,
-  verifySlh128s, verifySlhCompactJws,
+  verifySlh128s, verifySlhCompactJws, isNativeSlh128sSupported,
+  importEd25519PublicJwk, pqPublicBytesFromJwk, verifyHybridJws, sha256Hex,
+  ed25519JwkThumbprintFromRaw, pqJwkThumbprintFromRaw, isNativeMlDsa65Supported,
 } from '../lib/crypto.mjs';
 import { parseDnsPins } from '../lib/verify.mjs';
+import { nativeSlhTestKeys } from './fixtures/native-slh.mjs';
 
 const bytes = (s) => Buffer.from(s);
-const keys = generateKeyPairSync('slh-dsa-sha2-128s');
-const pub = Buffer.from(keys.publicKey.export({ format: 'jwk' }).pub, 'base64url');
-const kid = slhJwkThumbprintFromRaw(pub);
-const jwk = { alg: SLH_ALG, kty: 'AKP', pub: b64urlEncode(pub), kid };
-const jwks = { slh_keys: [jwk] };
-const header = makeProtectedHeaderB64u('cf-sth+jwt', kid, SLH_ALG);
+let keys, pub, kid, jwk, jwks, header, payload, manifest;
+function nativeTest(name, run) {
+  test(name, (t) => {
+    const fixture = nativeSlhTestKeys();
+    if (!fixture) return t.skip('this Node.js lacks SLH-DSA key generation or JWK export/import');
+    if (!keys) {
+      keys = fixture;
+      pub = fixture.raw;
+      kid = slhJwkThumbprintFromRaw(pub);
+      jwk = { alg: SLH_ALG, kty: 'AKP', pub: b64urlEncode(pub), kid };
+      jwks = { slh_keys: [jwk] };
+      header = makeProtectedHeaderB64u('cf-sth+jwt', kid, SLH_ALG);
+      payload = b64urlEncode(bytes(canonicalJson({ ...baseClaims, sig_slh: { alg: SLH_ALG, kid } })));
+      manifest = { ...head(payload), sth_slh: token() };
+    }
+    return run(t);
+  });
+}
+function verificationTest(name, run) {
+  test(name, (t) => {
+    if (!isNativeSlh128sSupported()) return t.skip('this Node.js cannot import SLH-DSA public JWKs');
+    return run(t);
+  });
+}
 const baseClaims = { v: 1, iss: 'did:web:example.test', iat: 1, size: 0, root: '00'.repeat(32), history_sha256: b64urlEncode(sha256(bytes('[]'))) };
-const payload = b64urlEncode(bytes(canonicalJson({ ...baseClaims, sig_slh: { alg: SLH_ALG, kid } })));
 const classical = (p) => `${makeProtectedHeaderB64u('cf-sth+jwt', kid)}.${p}.${b64urlEncode(Buffer.alloc(64))}`;
 const head = (p) => ({ v: 1, issuer: baseClaims.iss, iat: 1, size: 0, root: baseClaims.root, entries: [], history: [], sth: classical(p) });
 const token = (h = header, p = payload, options = {}) => `${h}.${p}.${b64urlEncode(sign(null, bytes(`${h}.${p}`), { key: keys.privateKey, ...options }))}`;
-const manifest = { ...head(payload), sth_slh: token() };
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const badPad = (s) => {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -64,7 +83,7 @@ test('NIST fixture retains the external pure-mode groups and all 14 sigVer outco
   assert.deepEqual(nistSigGen.tests.map(({ tcId }) => tcId), [159]);
 });
 
-test('native crypto agrees with all 14 NIST sigVer cases using their supplied contexts', (t) => {
+verificationTest('native crypto agrees with all 14 NIST sigVer cases using their supplied contexts', (t) => {
   for (const vector of nistSigVer.tests) {
     const key = createPublicKey({
       key: { kty: 'AKP', alg: SLH_ALG, pub: nistBytes(vector.pk).toString('base64url') },
@@ -77,7 +96,7 @@ test('native crypto agrees with all 14 NIST sigVer cases using their supplied co
   }
 });
 
-test('Sounding agrees with NIST on compatible empty-context verification cases', () => {
+verificationTest('Sounding agrees with NIST on compatible empty-context verification cases', () => {
   // Only tc266 in sigVer has an empty context, and it is a rejection.
   const emptyContext = nistSigVer.tests.filter(({ context }) => context === '');
   assert.deepEqual(emptyContext.map(({ tcId }) => tcId), [266]);
@@ -92,7 +111,7 @@ test('Sounding agrees with NIST on compatible empty-context verification cases',
     true, 'NIST sigGen tg19 tc159');
 });
 
-test('Sounding keeps its empty-context profile for NIST signatures with nonempty contexts', () => {
+verificationTest('Sounding keeps its empty-context profile for NIST signatures with nonempty contexts', () => {
   for (const vector of nistSigVer.tests.filter(({ testPassed }) => testPassed)) {
     assert.ok(nistBytes(vector.context).length > 0);
     // These signatures pass with NIST's contexts, but do not sign an empty-context message.
@@ -101,7 +120,7 @@ test('Sounding keeps its empty-context profile for NIST signatures with nonempty
   }
 });
 
-test('native SLH-DSA pure mode binds message and empty context', () => {
+nativeTest('native SLH-DSA pure mode binds message and empty context', () => {
   const message = bytes('functional conformance only');
   const signature = sign(null, message, keys.privateKey);
   assert.equal(signature.length, 7856);
@@ -113,7 +132,7 @@ test('native SLH-DSA pure mode binds message and empty context', () => {
   assert.equal(verifySlh128s(pub, message, withContext), false);
 });
 
-test('third signature requirement comes independently from signed payload and DNS', () => {
+nativeTest('third signature requirement comes independently from signed payload and DNS', () => {
   assert.equal(verifyManifestSlh(manifest, jwks).ok, true);
   assert.equal(verifyManifestSlh(manifest, jwks, { dnsKid: kid }).verifiedMath, true);
   const missing = clone(manifest);
@@ -126,7 +145,7 @@ test('third signature requirement comes independently from signed payload and DN
   assert.equal(verifyManifestSlh(manifest, jwks, { dnsKid: 'other' }).ok, false);
 });
 
-test('SLH JWS requires canonical alg, kid and typ, shared payload and exact signature size', () => {
+nativeTest('SLH JWS requires canonical alg, kid and typ, shared payload and exact signature size', () => {
   for (const h of [
     makeProtectedHeaderB64u('wrong+jwt', kid, SLH_ALG),
     makeProtectedHeaderB64u('cf-sth+jwt', kid, 'SLH-DSA-SHA2-192s'),
@@ -142,7 +161,7 @@ test('SLH JWS requires canonical alg, kid and typ, shared payload and exact sign
   assert.equal(verifySlhCompactJws(pub, header, payload, parts.join('.')).ok, false);
 });
 
-test('SLH keys and signed declaration reject wrong shape, wrong fingerprints and unused bits', () => {
+nativeTest('SLH keys and signed declaration reject wrong shape, wrong fingerprints and unused bits', () => {
   for (const key of [
     { ...jwk, pub: badPad(jwk.pub) }, { ...jwk, kid: 'other' },
     { ...jwk, pub: b64urlEncode(Buffer.alloc(31)) }, { ...jwk, pub: b64urlEncode(Buffer.alloc(33)) },
@@ -159,14 +178,14 @@ test('SLH keys and signed declaration reject wrong shape, wrong fingerprints and
   assert.equal(parseDnsPins([`v=cf3-slh; manifest_slh=${badPad(kid)}`]).cf3Slh, null);
 });
 
-test('SLH current-head payload must be canonical even with a valid signature', () => {
+nativeTest('SLH current-head payload must be canonical even with a valid signature', () => {
   const p = b64urlEncode(bytes(' ' + canonicalJson({ ...baseClaims, sig_slh: { alg: SLH_ALG, kid } })));
   const signed = token(header, p);
   assert.equal(verifySlhCompactJws(pub, header, p, signed).ok, true);
   assert.equal(verifyManifestSlh({ ...head(p), sth_slh: signed }, jwks).error, 'noncanonical_sth_payload');
 });
 
-test('SLH JWK permits only the optional manifest role and known members', () => {
+nativeTest('SLH JWK permits only the optional manifest role and known members', () => {
   assert.equal(verifyManifestSlh(manifest, { slh_keys: [{ ...jwk, role: 'manifest' }] }).ok, true);
   assert.equal(verifyManifestSlh(manifest, jwks).ok, true);
   for (const extra of [{ role: 'online' }, { role: null }, { extra: true }]) {
@@ -174,7 +193,7 @@ test('SLH JWK permits only the optional manifest role and known members', () => 
   }
 });
 
-test('standalone head validation rejects empty DNS kids, malformed parts and oversized tokens', () => {
+nativeTest('standalone head validation rejects empty DNS kids, malformed parts and oversized tokens', () => {
   const old = head(b64urlEncode(bytes(canonicalJson(baseClaims))));
   for (const m of [manifest, old]) assert.equal(verifyManifestSlh(m, m === old ? {} : jwks, { dnsKid: '' }).ok, false);
   const parts = manifest.sth.split('.');
@@ -187,22 +206,98 @@ test('standalone head validation rejects empty DNS kids, malformed parts and ove
   assert.equal(verifyManifestSlh(manifest, jwks, null).ok, false);
 });
 
-test('every head payload must be canonical JSON with its exact schema, even before SLH', () => {
-  for (const text of [' ' + canonicalJson(baseClaims), canonicalJson({ ...baseClaims, extra: true }), canonicalJson({ ...baseClaims, iss: '\ud800' }), '{"v":1,"v":1}', '[]', 'null']) {
+nativeTest('third-signature heads require canonical JSON, exact schema and a matching signature pair', () => {
+  const claims = { ...baseClaims, sig_slh: { alg: SLH_ALG, kid } };
+  for (const text of [' ' + canonicalJson(claims), canonicalJson({ ...claims, extra: true }), canonicalJson({ ...claims, iss: '\ud800' }), '{"v":1,"v":1}', '[]', 'null']) {
     const p = b64urlEncode(bytes(text));
-    assert.equal(verifyManifestSlh(head(p), {}).ok, false, text);
+    assert.equal(verifyManifestSlh({ ...head(p), sth_slh: manifest.sth_slh }, jwks).ok, false, text);
   }
-  const old = head(b64urlEncode(bytes(canonicalJson(baseClaims))));
-  assert.equal(verifyManifestSlh(old, {}).ok, true);
   for (const field of ['v', 'iss', 'iat', 'size', 'root']) {
-    const bad = { ...baseClaims }; delete bad[field];
-    assert.equal(verifyManifestSlh(head(b64urlEncode(bytes(canonicalJson(bad)))), {}).ok, false, field);
+    const bad = { ...claims }; delete bad[field];
+    assert.equal(verifyManifestSlh({ ...head(b64urlEncode(bytes(canonicalJson(bad)))), sth_slh: manifest.sth_slh }, jwks).ok, false, field);
   }
-  const p = b64urlEncode(bytes(canonicalJson({ ...baseClaims, sig: { policy: 'cf-sig-v3', kids: [kid, kid] } })));
-  const h = head(p);
+  const p = b64urlEncode(bytes(canonicalJson({ ...claims, sig: { policy: 'cf-sig-v3', kids: [kid, kid] } })));
+  const h = { ...head(p), sth_slh: token(header, p) };
   const pq = (data) => `${makeProtectedHeaderB64u('cf-sth+jwt', kid, 'ML-DSA-65')}.${data}.${b64urlEncode(Buffer.alloc(3309))}`;
-  assert.equal(verifyManifestSlh({ ...h, sth_pq: pq(p) }, {}).ok, true);
-  assert.equal(verifyManifestSlh({ ...h, sth_pq: pq(b64urlEncode(bytes(canonicalJson(baseClaims)))) }, {}).ok, false);
-  assert.equal(verifyManifestSlh({ ...h, sth_pq: pq(p) + '.extra' }, {}).ok, false);
-  assert.equal(verifyManifestSlh(h, {}).ok, false);
+  assert.equal(verifyManifestSlh({ ...h, sth_pq: pq(p) }, jwks).ok, true);
+  assert.equal(verifyManifestSlh({ ...h, sth_pq: pq(b64urlEncode(bytes(canonicalJson(baseClaims)))) }, jwks).ok, false);
+  assert.equal(verifyManifestSlh({ ...h, sth_pq: pq(p) + '.extra' }, jwks).ok, false);
+  assert.equal(verifyManifestSlh(h, jwks).ok, false);
+  assert.equal(verifyManifestSlh({ ...manifest, iat: 2 }, jwks).error, 'invalid_manifest_schema');
+  assert.equal(verifyManifestSlh({ ...manifest, v: 2 }, jwks).error, 'invalid_manifest_schema');
+  assert.equal(verifyManifestSlh({ ...manifest, issuer: 'did:web:other.test' }, jwks).error, 'invalid_manifest_schema');
+  assert.equal(verifyManifestSlh({ ...manifest, history: ['different'] }, jwks).error, 'invalid_history_hash');
+});
+
+const liveFixture = JSON.parse(readFileSync(new URL('./fixtures/live-two-signature-manifest.json', import.meta.url), 'utf8'));
+const liveManifest = JSON.parse(liveFixture.manifest_text);
+const liveJwks = JSON.parse(liveFixture.jwks_text);
+
+test('public two-signature manifest fixture retains its original shape and response digests', () => {
+  assert.equal(sha256Hex(bytes(liveFixture.manifest_text)), liveFixture.source.manifest_sha256);
+  assert.equal(sha256Hex(bytes(liveFixture.jwks_text)), liveFixture.source.jwks_sha256);
+  assert.equal(Object.hasOwn(liveManifest, 'sth_slh'), false);
+  assert.equal(Object.hasOwn(liveJwks, 'slh_keys'), false);
+  assert.deepEqual(verifyManifestSlh(liveManifest, liveJwks), { ok: true, verifiedMath: false, error: null });
+});
+
+test('legacy two-signature schema preserves valid signatures without third-signature extension rules', async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip('this Node.js cannot verify ML-DSA-65');
+  const ed = generateKeyPairSync('ed25519');
+  const edJwk = ed.publicKey.export({ format: 'jwk' });
+  const edKid = ed25519JwkThumbprintFromRaw(Buffer.from(edJwk.x, 'base64url'));
+  const edKey = await importEd25519PublicJwk(edJwk);
+  const pq = generateKeyPairSync('ml-dsa-65');
+  const pqPubBytes = pq.publicKey.export({ type: 'spki', format: 'der' }).subarray(-1952);
+  const pqKid = pqJwkThumbprintFromRaw(pqPubBytes);
+  const base = { v: 1, iss: 'did:web:example.test', iat: 1, size: 1, root: '00'.repeat(32), sig: { policy: 'cf-sig-v3', kids: [edKid, pqKid] } };
+  const signHead = (alg, kid, key, payload) => {
+    const h = makeProtectedHeaderB64u('cf-sth+jwt', kid, alg);
+    return `${h}.${payload}.${b64urlEncode(sign(null, bytes(`${h}.${payload}`), key))}`;
+  };
+  const cases = [
+    { name: 'no history hash' },
+    { name: 'independent outer timestamp', outer: { iat: 2 } },
+    { name: 'no outer version', omit: ['v'] },
+    { name: 'no outer issuer', omit: ['issuer'] },
+    { name: 'manifest extension', outer: { extension: true } },
+    { name: 'claim extension', claims: { extension: true } },
+    { name: 'entry extension', entry: { extension: true } },
+  ];
+  for (const variant of cases) {
+    const payload = b64urlEncode(bytes(canonicalJson({ ...base, ...variant.claims })));
+    const legacy = {
+      v: 1, issuer: base.iss, iat: 1, size: 1, root: base.root, history: [],
+      entries: [{ path: '/example.json', len: 2, type: 'application/json', sha256: '00'.repeat(32), ...variant.entry }],
+      sth: signHead('Ed25519', edKid, ed.privateKey, payload),
+      sth_pq: signHead('ML-DSA-65', pqKid, pq.privateKey, payload),
+      ...variant.outer,
+    };
+    for (const member of variant.omit || []) delete legacy[member];
+    const result = await verifyHybridJws({
+      typ: 'cf-sth+jwt', classical: legacy.sth, pq: legacy.sth_pq,
+      edKey, edKid, pqPubBytes, pqKid,
+    });
+    assert.equal(result.ok, true, `${variant.name}: ${result.error}`);
+    assert.deepEqual(verifyManifestSlh(legacy, {}), { ok: true, verifiedMath: false, error: null }, variant.name);
+    assert.equal(verifyManifestSlh(legacy, { slh_keys: [] }).error, 'third_signature_required');
+    assert.equal(verifyManifestSlh(legacy, {}, { dnsKid: b64urlEncode(Buffer.alloc(32)) }).error, 'third_signature_required');
+    assert.equal(verifyManifestSlh({ ...legacy, sth_slh: null }, {}).ok, false);
+  }
+});
+
+test('public two-signature manifest fixture verifies both published signatures', async (t) => {
+  const edHeader = JSON.parse(Buffer.from(liveManifest.sth.split('.')[0], 'base64url'));
+  const pqHeader = JSON.parse(Buffer.from(liveManifest.sth_pq.split('.')[0], 'base64url'));
+  const ed = liveJwks.keys.find(({ kid }) => kid === edHeader.kid);
+  const pq = liveJwks.pq_keys.find(({ kid }) => kid === pqHeader.kid);
+  const result = await verifyHybridJws({
+    typ: 'cf-sth+jwt', classical: liveManifest.sth, pq: liveManifest.sth_pq,
+    edKey: await importEd25519PublicJwk(ed), edKid: ed.kid,
+    pqPubBytes: pqPublicBytesFromJwk(pq), pqKid: pq.kid,
+  });
+  if (result.error === 'ml_dsa_65_unavailable') return t.skip(result.reason);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.claims.root, liveManifest.root);
+  assert.equal(verifyManifestSlh(liveManifest, liveJwks).ok, true);
 });
