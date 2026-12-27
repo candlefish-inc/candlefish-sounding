@@ -1033,6 +1033,7 @@ async function buildMockV3Site({
         log: pq.log.kid,
         assets: pq.assets.kid,
       },
+      ...(includeSlhKeysInJwks ? { slh_dsa_sha2_128s: { manifest: slhKid } } : {}),
     },
   };
 
@@ -1275,7 +1276,28 @@ test("verifySite and CLI verify a manifest carrying a third signature (sth_slh),
   });
   assert.equal(fullRes.ok, true, JSON.stringify(fullRes.checks.filter((c) => !c.ok), null, 2));
   assert.deepEqual(fullRes.notes, []);
+  const fullFactsCheck = fullRes.checks.find((c) => c.name === "Facts bind the separate manifest SLH key");
+  assert.equal(fullFactsCheck?.ok, true);
+  assert.equal(fullFactsCheck?.detail, `manifest_slh=${threeSigFull.slhKid.slice(0, 12)}...`);
   assert.match(fullRes.checks.find((c) => c.name.startsWith("Cryptographic inventory"))?.name || "", /#10 or later/);
+
+  // Missing third_keys in facts fails check #5 with the diagnostic error message.
+  const missingFactsSlh = await buildMockV3Site({
+    includeThirdSignature: true,
+    includeThirdKeyInPayload: true,
+    includeSlhKeysInJwks: true,
+    includeSlhKeyInFacts: false,
+    includeCf3SlhDns: true,
+  });
+  const missingFactsRes = await verifySite(missingFactsSlh.origin, {
+    skipRekor: true,
+    fetchImpl: missingFactsSlh.fetchImpl,
+    knownSiteKeys: missingFactsSlh.pinnedKeyset,
+  });
+  assert.equal(missingFactsRes.ok, false);
+  const badFactsCheck = missingFactsRes.checks.find((c) => c.name === "Facts bind the separate manifest SLH key");
+  assert.equal(badFactsCheck?.ok, false);
+  assert.equal(badFactsCheck?.detail, "verification.third_keys must name the published manifest key");
 
   // Staged rollout: sth_slh present before DNS publishes v=cf3-slh.
   const threeSigPreDns = await buildMockV3Site({
@@ -1901,15 +1923,16 @@ test("Rekor is asked for both anchors: the manifest's has to be there, and a log
   assert.match(await faults(good(ofLog), { hits: 1 }), /Rekor's answer is not a list of entries/);
 });
 
-test("built-in 9 key IDs for candlefish.ai reject live key swaps (even with matching DNS) and note unknown hosts", async (t) => {
+test("built-in 10 key IDs for candlefish.ai reject live key swaps (even with matching DNS) and note unknown hosts", async (t) => {
   if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
 
-  // 1. Sanity-check the 9 built-in key IDs carried for candlefish.ai.
+  // 1. Sanity-check the 10 built-in key IDs carried for candlefish.ai.
   const cf = KNOWN_SITE_KEYS["candlefish.ai"];
   assert.ok(cf);
-  const allKids = [...Object.values(cf.ed25519), ...Object.values(cf.ml_dsa_65)];
-  assert.equal(allKids.length, 9);
-  assert.equal(new Set(allKids).size, 9);
+  assert.equal(cf.slh_dsa_sha2_128s?.manifest, "llCTq87vniZiZICnyvMg-EbK-M3bVb-LXNKpe5eiUuY");
+  const allKids = [...Object.values(cf.ed25519), ...Object.values(cf.ml_dsa_65), ...Object.values(cf.slh_dsa_sha2_128s)];
+  assert.equal(allKids.length, 10);
+  assert.equal(new Set(allKids).size, 10);
   for (const kid of allKids) assert.match(kid, /^[A-Za-z0-9_-]{43}$/);
 
   // 2. Full Cloudflare account takeover simulation on https://candlefish.ai:
@@ -1918,7 +1941,7 @@ test("built-in 9 key IDs for candlefish.ai reject live key swaps (even with matc
     const takeover = await buildMockV3Site({ origin: variantOrigin, includeRelease: true });
     const res = await verifySite(variantOrigin, { skipRekor: true, fetchImpl: takeover.fetchImpl });
     assert.equal(res.ok, false, `${variantOrigin} must fail when live keys differ from built-in pins`);
-    const pinCheck = res.checks.find((c) => c.name.includes("Pinned keys built into this tool for candlefish.ai"));
+    const pinCheck = res.checks.find((c) => c.name.includes("Pinned keys built into this tool for candlefish.ai (10 key IDs)"));
     assert.equal(pinCheck?.ok, false);
     assert.equal(pinCheck?.detail, UNKNOWN_KEYS_ERROR);
     // Every other check passed (proving DNS + site agreement alone would have been fooled without built-in pins):
@@ -2023,6 +2046,113 @@ test("built-in 9 key IDs for candlefish.ai reject live key swaps (even with matc
     otherRes.checks.some((c) => c.name.includes("Pinned keys built into this tool")),
     false
   );
+});
+
+test("pinned SLH-DSA-SHA2-128s manifest key passes on match and rejects swapped, stripped, or malformed keys even when origin and DNS agree", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("this Node.js cannot verify ML-DSA-65");
+  if (!nativeSlhTestKeys()) return t.skip("this Node.js lacks SLH-DSA key generation or JWK export/import");
+
+  // 1. Full 10-key takeover on https://candlefish.ai (attacker SLH key in JWKS, facts, manifest, and DNS v=cf3-slh).
+  const tenKeyTakeover = await buildMockV3Site({
+    origin: "https://candlefish.ai",
+    includeRelease: true,
+    includeThirdSignature: true,
+    includeThirdKeyInPayload: true,
+    includeSlhKeysInJwks: true,
+    includeSlhKeyInFacts: true,
+    includeCf3SlhDns: true,
+  });
+  for (const skipDns of [false, true]) {
+    const res = await verifySite("https://candlefish.ai", { skipDns, skipRekor: true, fetchImpl: tenKeyTakeover.fetchImpl });
+    assert.equal(res.ok, false);
+    const pinCheck = res.checks.find((c) => c.name === "Pinned keys built into this tool for candlefish.ai (10 key IDs)");
+    assert.equal(pinCheck?.ok, false);
+    assert.equal(pinCheck?.detail, UNKNOWN_KEYS_ERROR);
+    assert.deepEqual(res.checks.filter((c) => !c.ok && c !== pinCheck), []);
+  }
+
+  // 2. Pinned 10-key match passes end-to-end on a three-signature host.
+  const slhSite = await buildMockV3Site({
+    origin: "https://example.test",
+    includeRelease: true,
+    includeThirdSignature: true,
+    includeThirdKeyInPayload: true,
+    includeSlhKeysInJwks: true,
+    includeSlhKeyInFacts: true,
+    includeCf3SlhDns: true,
+  });
+  const slhPass = await verifySite(slhSite.origin, {
+    skipRekor: true,
+    fetchImpl: slhSite.fetchImpl,
+    knownSiteKeys: slhSite.pinnedKeyset,
+  });
+  assert.equal(slhPass.ok, true, JSON.stringify(slhPass.checks.filter((c) => !c.ok), null, 2));
+  const slhPassPin = slhPass.checks.find((c) => c.name === "Pinned keys built into this tool for example.test (10 key IDs)");
+  assert.equal(slhPassPin?.ok, true);
+  assert.equal(slhPassPin?.detail, "all 10 live key IDs match (5 Ed25519 + 4 ML-DSA-65 + 1 SLH-DSA-SHA2-128s)");
+
+  // 3. Swapping ONLY the SLH manifest key while altering both origin JWKS and DNS TXT together fails the built-in pin check.
+  const wrongSlhPins = {
+    "example.test": {
+      ...slhSite.pinnedKeyset["example.test"],
+      slh_dsa_sha2_128s: { manifest: "Z".repeat(43) },
+    },
+  };
+  for (const skipDns of [false, true]) {
+    const slhSwapRes = await verifySite(slhSite.origin, {
+      skipDns,
+      skipRekor: true,
+      fetchImpl: slhSite.fetchImpl,
+      knownSiteKeys: wrongSlhPins,
+    });
+    assert.equal(slhSwapRes.ok, false);
+    const slhSwapPin = slhSwapRes.checks.find((c) => c.name === "Pinned keys built into this tool for example.test (10 key IDs)");
+    assert.equal(slhSwapPin?.ok, false);
+    assert.equal(slhSwapPin?.detail, UNKNOWN_KEYS_ERROR);
+    assert.deepEqual(
+      slhSwapRes.checks.filter((c) => !c.ok && c !== slhSwapPin),
+      [],
+      "all non-pin checks pass when origin and DNS agree on the swapped SLH key, so the built-in pin catches it"
+    );
+  }
+
+  // 4. Stripping slh_keys, adding an extra SLH key, or serving a malformed SLH JWK with matching kid all fail pinned keys.
+  const slhParsed = resolveSiteKeyset(slhSite.jwks, slhSite.facts);
+  for (const badJwks of [
+    { ...slhSite.jwks, slh_keys: undefined },
+    { ...slhSite.jwks, slh_keys: [] },
+    { ...slhSite.jwks, slh_keys: [slhSite.jwks.slh_keys[0], slhSite.jwks.slh_keys[0]] },
+    { ...slhSite.jwks, slh_keys: [{ ...slhSite.jwks.slh_keys[0], pub: b64urlEncode(Buffer.alloc(32, 9)) }] },
+  ]) {
+    assert.equal(
+      checkPinnedSiteKeys("example.test", {
+        v3: slhParsed.v3,
+        jwks: badJwks,
+        edByRole: slhParsed.edByRole,
+        pqByRole: slhParsed.pqByRole,
+        knownSiteKeys: slhSite.pinnedKeyset,
+      }).detail,
+      UNKNOWN_KEYS_ERROR
+    );
+  }
+
+  // 5. Legacy 9-key knownSiteKeys without slh_dsa_sha2_128s remains backward compatible.
+  const legacyNinePins = {
+    "example.test": {
+      ed25519: slhSite.pinnedKeyset["example.test"].ed25519,
+      ml_dsa_65: slhSite.pinnedKeyset["example.test"].ml_dsa_65,
+    },
+  };
+  const legacyRes = checkPinnedSiteKeys("example.test", {
+    v3: slhParsed.v3,
+    jwks: slhSite.jwks,
+    edByRole: slhParsed.edByRole,
+    pqByRole: slhParsed.pqByRole,
+    knownSiteKeys: legacyNinePins,
+  });
+  assert.equal(legacyRes.ok, true);
+  assert.equal(legacyRes.keyCount, 9);
+  assert.equal(legacyRes.detail, "all 9 live key IDs match (5 Ed25519 + 4 ML-DSA-65)");
 });
 
 test("CLI check-cert verifies valid cf-sig-v3 certificate pair and rejects missing --pq", async (t) => {
