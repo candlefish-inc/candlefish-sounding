@@ -23,6 +23,8 @@ The `candlefish.ai` manifest carries a third signature (`sth_slh`) alongside its
 
 Publishing `slh_keys` also requires the third signature and cryptography inventory revision 10 or later (live `candlefish.ai` is at revision 11), including `slh-dsa-sha2-128s@1`. Manifests with a third signature or requirement must bind their history with `history_sha256`, use the defined member lists and match the outer `iat` to the signed head. These additional rules do not apply to a two-signature manifest with no third-signature declaration, key, signature or DNS requirement. DNS key fields use their defined names and values, accept ASCII spaces around separators, and may appear in any order after the version field; Unicode whitespace is rejected.
 
+Optional signed key handover (`manifest.handover`, `standby_keys`, `retired_keys`, `v=cf3-standby`, and `v=cf3-next`) lets `manifest_pq` rotate or recover without a verification gap across DNS propagation. A planned `rotate` handover is co-signed by the retired `manifest_pq` key, the new `manifest_pq` key, the active Ed25519 manifest key, and the active SLH-DSA manifest key when published; an emergency `recover` handover replaces the old key's vote with a recovery-only standby key that must match DNS `v=cf3-standby` (and, for built-in pinned hosts, an embedded `ml_dsa_65_standby` pin). Each handover statement binds `last_sth_sha256` to `manifest.history[manifest.history.length - 1]`, so a statement covers one release transition; subsequent releases either drop `handover` once DNS pins match or carry a newly signed handover anchored to their immediate predecessor.
+
 ```bash
 git clone https://github.com/candlefish-inc/candlefish-sounding.git
 cd candlefish-sounding

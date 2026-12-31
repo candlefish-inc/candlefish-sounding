@@ -12,17 +12,21 @@ import {
   isNativeSlh128sSupported,
   makePqProtectedHeaderB64u,
   makeProtectedHeaderB64u,
+  merkleLeafHash,
+  merkleTreeHead,
   PQ_ALG,
   pqJwkThumbprintFromRaw,
   sha256,
   sha256Hex,
+  SIG_POLICY_V3,
   SLH_ALG,
   slhJwkThumbprintFromRaw,
   utf8Bytes,
   validateJwksHandoverKeys,
   verifyManifestHandover,
+  verifySlhCompactJws,
 } from "../lib/crypto.mjs";
-import { checkPinnedSiteKeys, parseDnsPins, resolveDnssecPins } from "../lib/verify.mjs";
+import { checkPinnedSiteKeys, parseDnsPins, resolveDnssecPins, verifySite } from "../lib/verify.mjs";
 import { nativeSlhTestKeys } from "./fixtures/native-slh.mjs";
 
 function genEd() {
@@ -97,9 +101,13 @@ test("resolveDnssecPins permits a split ONLY on manifest_pq pending handover ver
   const splitFetch = async (url) =>
     url.includes("cloudflare") ? makeResp(k(3), [`v=cf3-next; manifest_pq_next=${k(13)}`]) : makeResp(k(13));
   const res = await resolveDnssecPins("_candlefish-keys.example.test", { fetchImpl: splitFetch });
-  assert.equal(res.ok, true);
+  // Direct callers fail closed (ok: false, pins: null); split descriptor is explicit for handover-aware verification.
+  assert.equal(res.ok, false);
+  assert.equal(res.pins, null);
   assert.equal(res.splitManifestPq, true);
+  assert.ok(res.splitPins);
   assert.deepEqual(new Set(res.manifestPqKids), new Set([k(3), k(13)]));
+  assert.equal(res.standbyKid, k(11));
   assert.equal(res.nextKid, k(13));
 
   // Splitting on online_pq MUST fail closed!
@@ -218,6 +226,20 @@ test("verifyManifestHandover verifies planned rotation and standby recovery and 
   assert.equal(recRes.purpose, "recover");
   assert.equal(recRes.standbyKid, standbyPq.kid);
 
+  // Built-in pin check MUST reject recovery when no built-in ml_dsa_65_standby pin exists or when it disagrees!
+  assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: recRes }).ok, false);
+  const pinnedWrongStandby = { "handover.test": { ...pinned["handover.test"], ml_dsa_65_standby: otherPq[0].kid } };
+  assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinnedWrongStandby, handover: recRes }).ok, false);
+  const pinnedWithStandby = { "handover.test": { ...pinned["handover.test"], ml_dsa_65_standby: standbyPq.kid } };
+  assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinnedWithStandby, handover: recRes }).ok, true);
+
+  // verifySlhCompactJws rejects unknown expectedTyp
+  if (slhFix) {
+    const badTypRes = verifySlhCompactJws(slhFix.raw, makeProtectedHeaderB64u("cf-other+jwt", slhKid, SLH_ALG), "e30", "a.b.c", { expectedTyp: "cf-other+jwt" });
+    assert.equal(badTypRes.ok, false);
+    assert.equal(badTypRes.error, "invalid_slh_header");
+  }
+
   // 3. Negative checks
   const unpinnedRecRes = await verifyManifestHandover({
     manifest: recManifest,
@@ -297,4 +319,205 @@ test("verifyManifestHandover verifies planned rotation and standby recovery and 
   // Standby key attempting self-promotion fails JWKS validation
   const badJwks = { ...jwks, pq_keys: [standbyPq.jwk, ...otherPq.map((k) => k.jwk)] };
   assert.equal(validateJwksHandoverKeys(badJwks).ok, false);
+});
+
+test("verifySite end-to-end wires handover across rotate, recover, split DNS, pre-announced cf3-next, and manifest failure", async (t) => {
+  if (!isNativeMlDsa65Supported()) return t.skip("Node build lacks native ML-DSA-65");
+  const slhFix = isNativeSlh128sSupported() ? nativeSlhTestKeys() : null;
+
+  const host = "e2e-handover.test";
+  const did = `did:web:${host}`;
+  const ed = Array.from({ length: 5 }, genEd);
+  const oldPq = genPq();
+  const newPq = genPq();
+  const thirdPq = genPq();
+  const standbyPq = genPq();
+  const otherPq = Array.from({ length: 3 }, genPq);
+  const slhKid = slhFix ? slhJwkThumbprintFromRaw(slhFix.raw) : null;
+  const slhJwk = slhFix ? { alg: SLH_ALG, kty: "AKP", pub: b64urlEncode(slhFix.raw), kid: slhKid, use: "sig" } : null;
+
+  const edRoles = ["manifest", "online", "log", "assets", "challenge"];
+  const pqRoles = ["manifest", "online", "log", "assets"];
+  const docBody = "# Hello\n";
+  const docBytes = utf8Bytes(docBody);
+  const entry = { path: "/index.md", type: "text/markdown", len: docBytes.length, sha256: sha256Hex(docBytes) };
+  const rootHex = Buffer.from(merkleTreeHead([merkleLeafHash(utf8Bytes(canonicalJson(entry)))])).toString("hex");
+  const prevSth = signJws(ed[0].privateKey, makeProtectedHeaderB64u("cf-sth+jwt", ed[0].kid), {
+    v: 1, iss: did, iat: 1798000000, size: 1, root: rootHex,
+    history_sha256: b64urlEncode(sha256(utf8Bytes(canonicalJson([])))),
+    sig: { kids: [ed[0].kid, oldPq.kid], policy: SIG_POLICY_V3 },
+    ...(slhKid ? { sig_slh: { alg: SLH_ALG, kid: slhKid } } : {}),
+  });
+  const history = [prevSth];
+
+  const buildScenario = ({
+    activeManifestPq = newPq,
+    includeStandbyRetired = true,
+    handoverPurpose = "rotate",
+    tamperHandover = false,
+    cfDnsPq = oldPq.kid,
+    ggDnsPq = newPq.kid,
+    cfNext = newPq.kid,
+    ggNext = null,
+    includeStandbyPin = true,
+    manifestStatus = 200,
+  } = {}) => {
+    const pqList = [activeManifestPq, ...otherPq];
+    const jwks = {
+      sig_policy: { current: SIG_POLICY_V3 },
+      keys: ed.map((k) => k.jwk),
+      pq_keys: pqList.map((k) => k.jwk),
+      ...(slhJwk ? { slh_keys: [slhJwk] } : {}),
+      ...(includeStandbyRetired
+        ? {
+            standby_keys: [{ ...standbyPq.jwk, role: "manifest_standby", purpose: "recovery_only" }],
+            retired_keys: [{ ...oldPq.jwk, role: "manifest_pq", retired_at: 1798000010, replaced_by: activeManifestPq.kid }],
+          }
+        : {}),
+    };
+    const didDoc = {
+      id: did,
+      verificationMethod: [
+        ...ed.map((k, i) => ({ id: `${did}#${edRoles[i]}`, controller: did, publicKeyJwk: k.jwk })),
+        ...pqList.map((k, i) => ({ id: `${did}#${pqRoles[i]}-pq`, controller: did, publicKeyJwk: k.jwk })),
+      ],
+    };
+    const facts = {
+      verification: {
+        keys: ed.map((k, i) => ({ role: edRoles[i], alg: "Ed25519", kid: k.kid })),
+        second_keys: pqList.map((k, i) => ({ role: pqRoles[i], alg: PQ_ALG, kid: k.kid })),
+        ...(slhKid ? { third_keys: [{ role: "manifest", alg: SLH_ALG, kid: slhKid }] } : {}),
+      },
+    };
+    const sthClaims = {
+      v: 1, iss: did, iat: 1798000020, size: 1, root: rootHex,
+      history_sha256: b64urlEncode(sha256(utf8Bytes(canonicalJson(history)))),
+      sig: { kids: [ed[0].kid, activeManifestPq.kid], policy: SIG_POLICY_V3 },
+      ...(slhKid ? { sig_slh: { alg: SLH_ALG, kid: slhKid } } : {}),
+    };
+    let handover;
+    if (handoverPurpose) {
+      const stmt = {
+        v: 1, iss: did, purpose: handoverPurpose, role: "manifest_pq", alg: PQ_ALG,
+        from: oldPq.kid, to: activeManifestPq.kid,
+        last_sth_sha256: sha256Hex(utf8Bytes(prevSth)),
+        sequence: 1, iat: 1798000010, not_after: 1798086410,
+      };
+      const typ = handoverPurpose === "rotate" ? HANDOVER_ROTATE_TYP : HANDOVER_RECOVER_TYP;
+      const votes = {
+        ...(handoverPurpose === "rotate"
+          ? { old: signJws(oldPq.privateKey, makePqProtectedHeaderB64u(typ, oldPq.kid), stmt) }
+          : { standby: signJws(standbyPq.privateKey, makePqProtectedHeaderB64u(typ, standbyPq.kid), stmt) }),
+        new: signJws(activeManifestPq.privateKey, makePqProtectedHeaderB64u(typ, activeManifestPq.kid), stmt),
+        ed: signJws(ed[0].privateKey, makeProtectedHeaderB64u(typ, ed[0].kid), stmt),
+        ...(slhFix ? { slh: signJws(slhFix.privateKey, makeProtectedHeaderB64u(typ, slhKid, SLH_ALG), stmt) } : {}),
+      };
+      if (tamperHandover) {
+        const parts = votes.new.split(".");
+        const bad = Buffer.from(parts[2], "base64url");
+        bad[0] ^= 0xff;
+        votes.new = `${parts[0]}.${parts[1]}.${b64urlEncode(bad)}`;
+      }
+      handover = { statement: stmt, votes };
+    }
+    const manifest = {
+      v: 1, issuer: did, iat: 1798000020, size: 1, root: rootHex, entries: [entry], history,
+      sth: signJws(ed[0].privateKey, makeProtectedHeaderB64u("cf-sth+jwt", ed[0].kid), sthClaims),
+      sth_pq: signJws(activeManifestPq.privateKey, makePqProtectedHeaderB64u("cf-sth+jwt", activeManifestPq.kid), sthClaims),
+      ...(slhFix ? { sth_slh: signJws(slhFix.privateKey, makeProtectedHeaderB64u("cf-sth+jwt", slhKid, SLH_ALG), sthClaims) } : {}),
+      ...(handover ? { handover } : {}),
+    };
+    const makeDns = (mpq, nextKid) => ({
+      Status: 0,
+      AD: true,
+      Answer: [
+        `v=cf1; manifest=${ed[0].kid}; online=${ed[1].kid}`,
+        `v=cf2-pq; manifest_pq=${mpq}; online_pq=${otherPq[0].kid}; log_pq=${otherPq[1].kid}; assets_pq=${otherPq[2].kid}`,
+        `v=cf2-roles; log=${ed[2].kid}; assets=${ed[3].kid}; challenge=${ed[4].kid}`,
+        ...(slhKid ? [`v=cf3-slh; manifest_slh=${slhKid}`] : []),
+        ...(includeStandbyPin ? [`v=cf3-standby; manifest_pq_standby=${standbyPq.kid}`] : []),
+        ...(nextKid ? [`v=cf3-next; manifest_pq_next=${nextKid}`] : []),
+      ].map((d) => ({ name: `_candlefish-keys.${host}.`, type: 16, data: `"${d}"` })),
+    });
+    const fetchImpl = async (url) => {
+      if (url.includes("cloudflare-dns.com")) return Response.json(makeDns(cfDnsPq, cfNext));
+      if (url.includes("dns.google")) return Response.json(makeDns(ggDnsPq, ggNext));
+      if (url.endsWith("/.well-known/jwks.json")) return Response.json(jwks);
+      if (url.endsWith("/.well-known/did.json")) return Response.json(didDoc);
+      if (url.endsWith("/facts.json")) return Response.json(facts);
+      if (url.endsWith("/manifest.json")) {
+        return manifestStatus === 200 ? Response.json(manifest) : new Response("err", { status: manifestStatus });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    return { fetchImpl };
+  };
+
+  const pinnedBase = {
+    [host]: {
+      ed25519: { manifest: ed[0].kid, online: ed[1].kid, log: ed[2].kid, assets: ed[3].kid, challenge: ed[4].kid },
+      ml_dsa_65: { manifest: oldPq.kid, online: otherPq[0].kid, log: otherPq[1].kid, assets: otherPq[2].kid },
+      ...(slhKid ? { slh_dsa_sha2_128s: { manifest: slhKid } } : {}),
+    },
+  };
+  const pinnedWithStandby = { [host]: { ...pinnedBase[host], ml_dsa_65_standby: standbyPq.kid } };
+  const findCheck = (res, substr) => res.checks.find((c) => c.name.includes(substr));
+
+  // 1. Split DNS + planned rotation verifies JWKS, DID, handover, built-in pin, DNSSEC, and cf2-pq
+  const rotSplit = await verifySite(`https://${host}`, { fetchImpl: buildScenario().fetchImpl, knownSiteKeys: pinnedBase, skipRekor: true });
+  assert.equal(findCheck(rotSplit, "standby_keys and retired_keys")?.ok, true);
+  assert.equal(findCheck(rotSplit, "DID document agrees")?.ok, true);
+  assert.equal(findCheck(rotSplit, "signed key handover verifies")?.ok, true);
+  assert.equal(findCheck(rotSplit, "Pinned keys built into")?.ok, true);
+  assert.equal(findCheck(rotSplit, "DNSSEC validation")?.ok, true);
+  assert.equal(findCheck(rotSplit, "post-quantum pins")?.ok, true);
+
+  // 2. Emergency recover verifies WITH built-in standby pin, FAILS WITHOUT it
+  const recOk = await verifySite(`https://${host}`, { fetchImpl: buildScenario({ handoverPurpose: "recover", cfNext: null }).fetchImpl, knownSiteKeys: pinnedWithStandby, skipRekor: true });
+  assert.equal(findCheck(recOk, "signed key handover verifies")?.ok, true);
+  assert.equal(findCheck(recOk, "Pinned keys built into")?.ok, true);
+  assert.equal(findCheck(recOk, "DNSSEC validation")?.ok, true);
+
+  const recNoBuiltinPin = await verifySite(`https://${host}`, { fetchImpl: buildScenario({ handoverPurpose: "recover", cfNext: null }).fetchImpl, knownSiteKeys: pinnedBase, skipRekor: true });
+  assert.equal(findCheck(recNoBuiltinPin, "Pinned keys built into")?.ok, false);
+
+  // 3. Split DNS WITHOUT handover fails DNSSEC check closed
+  const splitNoHo = await verifySite(`https://${host}`, { fetchImpl: buildScenario({ handoverPurpose: null }).fetchImpl, knownSiteKeys: pinnedBase, skipRekor: true });
+  assert.equal(findCheck(splitNoHo, "DNSSEC validation")?.ok, false);
+
+  // 4. Split DNS where one resolver returns a kid outside {from, to} fails closed
+  const splitBadKid = await verifySite(`https://${host}`, { fetchImpl: buildScenario({ ggDnsPq: thirdPq.kid }).fetchImpl, knownSiteKeys: pinnedBase, skipRekor: true });
+  assert.equal(findCheck(splitBadKid, "DNSSEC validation")?.ok, false);
+
+  // 5. Forged handover fails handover, pin, and split DNS checks
+  const forged = await verifySite(`https://${host}`, { fetchImpl: buildScenario({ tamperHandover: true }).fetchImpl, knownSiteKeys: pinnedBase, skipRekor: true });
+  assert.equal(findCheck(forged, "signed key handover verifies")?.ok, false);
+  assert.equal(findCheck(forged, "Pinned keys built into")?.ok, false);
+  assert.equal(findCheck(forged, "DNSSEC validation")?.ok, false);
+
+  // 6. Pre-announced v=cf3-next with NO handover yet passes when disjoint, fails when colliding with active key
+  const preNextOk = await verifySite(`https://${host}`, {
+    fetchImpl: buildScenario({ activeManifestPq: oldPq, includeStandbyRetired: false, handoverPurpose: null, cfDnsPq: oldPq.kid, ggDnsPq: oldPq.kid, cfNext: newPq.kid, ggNext: newPq.kid, includeStandbyPin: false }).fetchImpl,
+    knownSiteKeys: pinnedBase,
+    skipRekor: true,
+  });
+  assert.equal(findCheck(preNextOk, "DNSSEC validation")?.ok, true);
+  assert.equal(findCheck(preNextOk, "post-quantum pins")?.ok, true);
+
+  const preNextCollide = await verifySite(`https://${host}`, {
+    fetchImpl: buildScenario({ activeManifestPq: oldPq, includeStandbyRetired: false, handoverPurpose: null, cfDnsPq: oldPq.kid, ggDnsPq: oldPq.kid, cfNext: oldPq.kid, ggNext: oldPq.kid, includeStandbyPin: false }).fetchImpl,
+    knownSiteKeys: pinnedBase,
+    skipRekor: true,
+  });
+  assert.equal(findCheck(preNextCollide, "post-quantum pins")?.ok, false);
+
+  // 7. When /manifest.json fetch fails (HTTP 500), built-in pin and DNSSEC checks are still recorded
+  const man500 = await verifySite(`https://${host}`, {
+    fetchImpl: buildScenario({ activeManifestPq: oldPq, includeStandbyRetired: false, handoverPurpose: null, cfDnsPq: oldPq.kid, ggDnsPq: oldPq.kid, cfNext: null, includeStandbyPin: false, manifestStatus: 500 }).fetchImpl,
+    knownSiteKeys: pinnedBase,
+    skipRekor: true,
+  });
+  assert.equal(man500.ok, false);
+  assert.equal(findCheck(man500, "Pinned keys built into")?.ok, true);
+  assert.equal(findCheck(man500, "DNSSEC validation")?.ok, true);
 });
