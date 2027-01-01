@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   b64urlEncode,
   canonicalJson,
@@ -370,6 +375,7 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
     ggNext = null,
     includeStandbyPin = true,
     manifestStatus = 200,
+    authenticated = true,
   } = {}) => {
     const pqList = [activeManifestPq, ...otherPq];
     const jwks = {
@@ -449,7 +455,7 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
       ].map((d) => ({ name: `_candlefish-keys.${host}.`, type: 16, data: `"${d}"` })),
     });
     const fetchImpl = async (url) => {
-      if (url.includes("cloudflare-dns.com")) return Response.json(makeDns(cfDnsPq, cfNext));
+      if (url.includes("cloudflare-dns.com")) return Response.json({ ...makeDns(cfDnsPq, cfNext), AD: authenticated });
       if (url.includes("dns.google")) return Response.json(makeDns(ggDnsPq, ggNext));
       if (url.endsWith("/.well-known/jwks.json")) return Response.json(jwks);
       if (url.endsWith("/.well-known/did.json")) return Response.json(didDoc);
@@ -554,6 +560,10 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
     const split = await ask({ ...moved, cfDnsPq: oldPq.kid, handoverPurpose }, newer);
     assert.deepEqual(split.oks.slice(0, 2), [true, false], `${handoverPurpose}: and with one resolver on it`);
     assert.match(split.details[1], OVER);
+    // What is wrong for another reason keeps that reason: an answer that DNSSEC does not vouch for, and a key that nobody handed over to.
+    const why = async (scenario) => findCheck(await verifySite(`https://${host}`, { fetchImpl: buildScenario({ ...late, handoverPurpose, ...scenario }).fetchImpl, knownSiteKeys: newer, skipRekor: true }), "DNSSEC validation").detail;
+    assert.match(await why({ authenticated: false }), /^DNSSEC validation failed/);
+    assert.match(await why({ ggDnsPq: thirdPq.kid }), /^DNSSEC resolvers split on manifest_pq/);
     const done = await ask({ ...moved, handoverPurpose }, newer);
     assert.deepEqual(done.oks, [true, true, true], `${handoverPurpose}: whoever is with the new key needs no window`);
     assert.match(done.handover, /, ended 2026-12-24T04:26Z$/);
@@ -588,4 +598,47 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
   assert.match((await keysAt({}, pinnedBase)).detail, OVER);
   assert.match((await keysAt({}, pinnedBase, swapped)).detail, notOurs);
   assert.equal((await keysAt({}, newer)).ok, true);
+
+  // 10. The commands themselves, in a version that is built with these keys
+  const folder = mkdtempSync(join(tmpdir(), "candlefish-sounding-"));
+  const preload = `data:text/javascript,${encodeURIComponent(`
+    import { readFileSync } from "node:fs";
+    import { registerHooks } from "node:module";
+    const { known, site, now } = JSON.parse(readFileSync(process.env.SITE_FILE, "utf8"));
+    registerHooks({ load(url, context, next) {
+      const loaded = next(url, context), own = "export const KNOWN_SITE_KEYS = Object.freeze({";
+      if (!url.endsWith("/lib/verify.mjs")) return loaded;
+      const text = String(loaded.source);
+      if (text.split(own).length !== 2) throw new Error("the built-in keys are not where they were");
+      return { ...loaded, source: text.replace(own, () => own + "..." + JSON.stringify(known) + ",") };
+    } });
+    Date.now = () => now * 1000;
+    globalThis.fetch = async (url) => { const { pathname } = new URL(url); return Object.hasOwn(site, pathname) ? Response.json(site[pathname]) : new Response("none", { status: 404 }); };
+  `)}`;
+  const command = async (args, { scenario = {}, known, now = 1798000030, paths = ["/.well-known/jwks.json", "/facts.json", "/manifest.json"] }) => {
+    const { fetchImpl } = buildScenario(scenario), site = {};
+    for (const path of paths) site[path] = await (await fetchImpl(`https://${host}${path}`)).json();
+    writeFileSync(join(folder, "site.json"), JSON.stringify({ known, site, now }));
+    const cli = fileURLToPath(new URL("../bin/candlefish-sounding.mjs", import.meta.url));
+    const { status, stderr } = spawnSync(process.execPath, ["--import", preload, cli, ...args, `https://${host}`], { encoding: "utf8", env: { ...process.env, SITE_FILE: join(folder, "site.json") } });
+    assert.equal(status, 1);
+    return stderr;
+  };
+  try {
+    // Past the keys, a certificate that is none and a site without /mcp are what stops them.
+    for (const [args, beyond] of [[["check-cert", "a.b.c"], /^Invalid cf-sig-v3 certificate/], [["solve"], /^HTTP 404 from https:\/\/e2e-handover\.test\/mcp/]]) {
+      assert.match(await command(args, { known: pinnedBase }), beyond, `${args[0]}: an open handover takes it from the key it is built with to the new one`);
+      assert.match(await command(args, { known: pinnedWithStandby, scenario: { handoverPurpose: "recover" } }), beyond);
+      assert.match(await command(args, { known: pinnedBase, scenario: { handoverPurpose: "recover" } }), notOurs);
+      assert.match(await command(args, { known: pinnedBase, scenario: { handoverPurpose: null } }), notOurs);
+      assert.match(await command(args, { known: pinnedBase, now: 1798086411 }), OVER);
+      assert.match(await command(args, { known: newer, now: 1798086411 }), beyond);
+    }
+    const bare = ["/.well-known/jwks.json", "/facts.json"];
+    assert.match(await command(["check-cert", "a.b.c"], { known: newer, paths: bare }), /^Invalid cf-sig-v3 certificate/, "a certificate needs no manifest");
+    assert.match(await command(["check-cert", "a.b.c"], { known: pinnedBase, paths: bare }), notOurs);
+    assert.match(await command(["solve"], { known: newer, paths: bare }), /^HTTP 404 from https:\/\/e2e-handover\.test\/manifest\.json/);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
