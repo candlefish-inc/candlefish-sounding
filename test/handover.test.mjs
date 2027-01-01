@@ -211,7 +211,10 @@ test("verifyManifestHandover verifies planned rotation and standby recovery and 
   const pqByRole = { manifest: newPq, online: otherPq[0], log: otherPq[1], assets: otherPq[2] };
   assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: rotRes }).ok, true);
   assert.equal(rotRes.open, true);
-  for (const open of [false, undefined, "yes"]) assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: { ...rotRes, open } }).ok, false);
+  for (const open of [false, undefined, "yes"]) {
+    const { ok, detail } = checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: { ...rotRes, open } });
+    assert.deepEqual([ok, /window|ended on/.test(detail)], [false, open === false]);
+  }
   assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: null }).ok, false);
 
   // 2. Emergency standby recovery verifies
@@ -536,7 +539,7 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
   };
   const late = { cfDnsPq: oldPq.kid, ggDnsPq: oldPq.kid, cfNext: null }, moved = { cfDnsPq: newPq.kid, ggDnsPq: newPq.kid, cfNext: null };
   const newer = { [host]: { ...pinnedWithStandby[host], ml_dsa_65: { ...pinnedWithStandby[host].ml_dsa_65, manifest: newPq.kid } } };
-  const OVER = /still names the key that was replaced, and the handover from it ended on 2026-12-24/;
+  const OVER = new RegExp(`still names the key that was replaced \\(${oldPq.kid.slice(0, 12)}\\.\\.\\.\\), and the handover from it ended on 2026-12-24`);
   for (const handoverPurpose of ["rotate", "recover"]) {
     t.mock.timers.setTime(1798086410_000);
     const last = await ask({ ...late, handoverPurpose }, pinnedWithStandby);
@@ -546,7 +549,7 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
     const after = await ask({ ...late, handoverPurpose }, pinnedWithStandby);
     assert.deepEqual(after.oks, [false, true, false], `${handoverPurpose}: the second after it, with DNS and this tool on the old key`);
     assert.match(after.details[0], OVER);
-    assert.match(after.details[0], /^This version .* A newer version of this tool knows the new one\.$/);
+    assert.match(after.details[0], /^This version .* Look for a newer version of this tool\.$/);
     assert.match(after.details[2], OVER);
     const split = await ask({ ...moved, cfDnsPq: oldPq.kid, handoverPurpose }, newer);
     assert.deepEqual(split.oks.slice(0, 2), [true, false], `${handoverPurpose}: and with one resolver on it`);
@@ -571,7 +574,18 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
   assert.equal((await keysAt({ handoverPurpose: null }, pinnedBase)).ok, false);
   for (const manifest of [null, "no", { handover: null }]) assert.equal((await keysAt({}, pinnedBase, (site) => ({ ...site, manifest }))).ok, false, "without a manifest the keys have to be the ones that are built in");
   assert.equal((await keysAt({}, {})).known, false);
+  // The handover is a good one, but not for whoever has changed another key with it. Then it is not the window that is at fault, on either day.
+  const swapped = (site) => {
+    const other = otherPq[0].kid, key = thirdPq.jwk;
+    return { ...site, jwks: { ...site.jwks, pq_keys: site.jwks.pq_keys.map((jwk) => (jwk.kid === other ? key : jwk)) }, facts: JSON.parse(JSON.stringify(site.facts).replaceAll(other, key.kid)) };
+  };
+  const notOurs = /^These are not the keys this version knows\./;
+  assert.match((await keysAt({}, pinnedBase, swapped)).detail, notOurs);
+  // And a manifest key that cannot be read is a no, in words.
+  const unread = await keysAt({}, pinnedBase, (site) => ({ ...site, jwks: { ...site.jwks, keys: site.jwks.keys.map((jwk) => (jwk.kid === ed[0].kid ? { ...jwk, x: "AA" } : jwk)) } }));
+  assert.deepEqual([unread.ok, notOurs.test(unread.detail)], [false, true]);
   t.mock.timers.setTime(1798086411_000);
   assert.match((await keysAt({}, pinnedBase)).detail, OVER);
+  assert.match((await keysAt({}, pinnedBase, swapped)).detail, notOurs);
   assert.equal((await keysAt({}, newer)).ok, true);
 });
