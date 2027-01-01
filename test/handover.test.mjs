@@ -26,7 +26,7 @@ import {
   verifyManifestHandover,
   verifySlhCompactJws,
 } from "../lib/crypto.mjs";
-import { checkPinnedSiteKeys, parseDnsPins, resolveDnssecPins, verifySite } from "../lib/verify.mjs";
+import { checkPinnedSiteKeys, checkPinnedSiteKeysAt, parseDnsPins, resolveDnssecPins, verifySite } from "../lib/verify.mjs";
 import { nativeSlhTestKeys } from "./fixtures/native-slh.mjs";
 
 function genEd() {
@@ -129,6 +129,8 @@ test("resolveDnssecPins permits a split ONLY on manifest_pq pending handover ver
 
 test("verifyManifestHandover verifies planned rotation and standby recovery and rejects forged/expired/self-promoted handovers", async (t) => {
   if (!isNativeMlDsa65Supported()) return t.skip("Node build lacks native ML-DSA-65");
+  // Inside the window of the handovers below.
+  t.mock.timers.enable({ apis: ["Date"], now: 1798000030_000 });
   const slhFix = isNativeSlh128sSupported() ? nativeSlhTestKeys() : null;
 
   const ed = Array.from({ length: 5 }, genEd);
@@ -208,6 +210,8 @@ test("verifyManifestHandover verifies planned rotation and standby recovery and 
   const edByRole = { manifest: ed[0].jwk, online: ed[1].jwk, log: ed[2].jwk, assets: ed[3].jwk, challenge: ed[4].jwk };
   const pqByRole = { manifest: newPq, online: otherPq[0], log: otherPq[1], assets: otherPq[2] };
   assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: rotRes }).ok, true);
+  assert.equal(rotRes.open, true);
+  for (const open of [false, undefined, "yes"]) assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: { ...rotRes, open } }).ok, false);
   assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: null }).ok, false);
 
   // 2. Emergency standby recovery verifies
@@ -325,6 +329,8 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
   if (!isNativeMlDsa65Supported()) return t.skip("Node build lacks native ML-DSA-65");
   const slhFix = isNativeSlh128sSupported() ? nativeSlhTestKeys() : null;
 
+  // The handovers below are open from 1798000010 to 1798086410.
+  t.mock.timers.enable({ apis: ["Date"], now: 1798000030_000 });
   const host = "e2e-handover.test";
   const did = `did:web:${host}`;
   const ed = Array.from({ length: 5 }, genEd);
@@ -520,4 +526,52 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
   assert.equal(man500.ok, false);
   assert.equal(findCheck(man500, "Pinned keys built into")?.ok, true);
   assert.equal(findCheck(man500, "DNSSEC validation")?.ok, true);
+
+  // 8. A handover takes whoever is still with the old key to the new one until the last second of its window, and then nobody
+  const PINS = ["Pinned keys built into", "DNSSEC validation", "post-quantum pins"];
+  const ask = async (scenario, known) => {
+    const res = await verifySite(`https://${host}`, { fetchImpl: buildScenario(scenario).fetchImpl, knownSiteKeys: known, skipRekor: true });
+    assert.equal(findCheck(res, "signed key handover verifies")?.ok, true, "the statement itself is a good one on any day");
+    return { oks: PINS.map((name) => findCheck(res, name)?.ok), details: PINS.map((name) => findCheck(res, name)?.detail), handover: findCheck(res, "signed key handover verifies").detail };
+  };
+  const late = { cfDnsPq: oldPq.kid, ggDnsPq: oldPq.kid, cfNext: null }, moved = { cfDnsPq: newPq.kid, ggDnsPq: newPq.kid, cfNext: null };
+  const newer = { [host]: { ...pinnedWithStandby[host], ml_dsa_65: { ...pinnedWithStandby[host].ml_dsa_65, manifest: newPq.kid } } };
+  const OVER = /still names the key that was replaced, and the handover from it ended on 2026-12-24/;
+  for (const handoverPurpose of ["rotate", "recover"]) {
+    t.mock.timers.setTime(1798086410_000);
+    const last = await ask({ ...late, handoverPurpose }, pinnedWithStandby);
+    assert.deepEqual(last.oks, [true, true, true], `${handoverPurpose}: the last second`);
+    assert.match(last.handover, /, until 2026-12-24T04:26Z$/);
+    t.mock.timers.setTime(1798086411_000);
+    const after = await ask({ ...late, handoverPurpose }, pinnedWithStandby);
+    assert.deepEqual(after.oks, [false, true, false], `${handoverPurpose}: the second after it, with DNS and this tool on the old key`);
+    assert.match(after.details[0], OVER);
+    assert.match(after.details[0], /^This version .* A newer version of this tool knows the new one\.$/);
+    assert.match(after.details[2], OVER);
+    const split = await ask({ ...moved, cfDnsPq: oldPq.kid, handoverPurpose }, newer);
+    assert.deepEqual(split.oks.slice(0, 2), [true, false], `${handoverPurpose}: and with one resolver on it`);
+    assert.match(split.details[1], OVER);
+    const done = await ask({ ...moved, handoverPurpose }, newer);
+    assert.deepEqual(done.oks, [true, true, true], `${handoverPurpose}: whoever is with the new key needs no window`);
+    assert.match(done.handover, /, ended 2026-12-24T04:26Z$/);
+    assert.deepEqual((await ask({ ...moved, handoverPurpose }, pinnedWithStandby)).oks, [false, true, true], `${handoverPurpose}: DNS on the new key does not stand in for a newer version`);
+  }
+
+  // 9. check-cert and solve ask no resolver, and go by the same handover
+  const keysAt = async (scenario, known, change = (site) => site) => {
+    const { fetchImpl } = buildScenario(scenario);
+    const json = async (path) => (await fetchImpl(`https://${host}${path}`)).json();
+    return checkPinnedSiteKeysAt(`https://${host}`, { ...change({ jwks: await json("/.well-known/jwks.json"), facts: await json("/facts.json"), manifest: await json("/manifest.json") }), knownSiteKeys: known });
+  };
+  t.mock.timers.setTime(1798086410_000);
+  assert.equal((await keysAt({}, pinnedBase)).ok, true);
+  assert.equal((await keysAt({ handoverPurpose: "recover" }, pinnedWithStandby)).ok, true);
+  assert.equal((await keysAt({ handoverPurpose: "recover" }, pinnedBase)).ok, false, "a recovery needs the standby key that is built in");
+  assert.equal((await keysAt({ tamperHandover: true }, pinnedBase)).ok, false);
+  assert.equal((await keysAt({ handoverPurpose: null }, pinnedBase)).ok, false);
+  for (const manifest of [null, "no", { handover: null }]) assert.equal((await keysAt({}, pinnedBase, (site) => ({ ...site, manifest }))).ok, false, "without a manifest the keys have to be the ones that are built in");
+  assert.equal((await keysAt({}, {})).known, false);
+  t.mock.timers.setTime(1798086411_000);
+  assert.match((await keysAt({}, pinnedBase)).detail, OVER);
+  assert.equal((await keysAt({}, newer)).ok, true);
 });
