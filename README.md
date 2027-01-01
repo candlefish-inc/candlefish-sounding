@@ -25,6 +25,8 @@ Publishing `slh_keys` also requires the third signature and cryptography invento
 
 Optional signed key handover (`manifest.handover`, `standby_keys`, `retired_keys`, `v=cf3-standby`, and `v=cf3-next`) lets `manifest_pq` rotate or recover without a verification gap across DNS propagation. A planned `rotate` handover is co-signed by the retired `manifest_pq` key, the new `manifest_pq` key, the active Ed25519 manifest key, and the active SLH-DSA manifest key when published; an emergency `recover` handover replaces the old key's vote with a recovery-only standby key that must match DNS `v=cf3-standby` (and, for built-in pinned hosts, an embedded `ml_dsa_65_standby` pin). Each handover statement binds `last_sth_sha256` to `manifest.history[manifest.history.length - 1]`, so a statement covers one release transition; subsequent releases either drop `handover` once DNS pins match or carry a newly signed handover anchored to their immediate predecessor.
 
+A handover has a window of seven days at most. Until it ends, DNS and the keys built into this tool may still name the old `manifest_pq` key. After it, both have to name the new one: `verify` then fails for whichever still names the old key and says on which day the window ended. `check-cert` and `solve` ask no resolver. They follow the same handover from the built-in keys, and for a `recover` handover they need the embedded standby pin.
+
 ```bash
 git clone https://github.com/candlefish-inc/candlefish-sounding.git
 cd candlefish-sounding

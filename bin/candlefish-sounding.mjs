@@ -28,7 +28,7 @@ import {
 import { signPresentation, solveChallenge, soundingIntroduceNonce } from "../lib/sounding.mjs";
 import {
   callMcp,
-  checkPinnedSiteKeys,
+  checkPinnedSiteKeysAt,
   fetchBytes,
   fetchJson,
   resolveSiteKeyset,
@@ -119,13 +119,15 @@ async function cmdCheckCert(args) {
     console.error("Provide a compact cf-sounding+jwt certificate.");
     process.exit(2);
   }
-  const [{ json: jwks }, { json: facts }] = await Promise.all([
+  const [{ json: jwks }, { json: facts }, manifest] = await Promise.all([
     fetchJson(`${origin}/.well-known/jwks.json`),
     fetchJson(`${origin}/facts.json`),
+    // Only for a signed handover from a key that this version knows. Without it, the keys have to be the ones it knows.
+    fetchJson(`${origin}/manifest.json`).then(({ json }) => json, () => null),
   ]);
   const { v3, edByRole, pqByRole } = resolveSiteKeyset(jwks, facts);
   const host = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
-  const pinCheck = checkPinnedSiteKeys(host, { v3, jwks, edByRole, pqByRole });
+  const pinCheck = await checkPinnedSiteKeysAt(origin, { jwks, facts, manifest });
   if (pinCheck.known && !pinCheck.ok) {
     console.error(pinCheck.detail);
     process.exit(1);
@@ -194,8 +196,7 @@ async function cmdSolve(args) {
     fetchJson(`${origin}/facts.json`),
   ]);
   const { v3, edByRole, pqByRole } = resolveSiteKeyset(jwks, facts);
-  const host = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
-  const pinCheck = checkPinnedSiteKeys(host, { v3, jwks, edByRole, pqByRole });
+  const pinCheck = await checkPinnedSiteKeysAt(origin, { jwks, facts, manifest });
   if (pinCheck.known && !pinCheck.ok) {
     console.error(pinCheck.detail);
     process.exit(1);

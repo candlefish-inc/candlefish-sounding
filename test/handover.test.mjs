@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   b64urlEncode,
   canonicalJson,
@@ -26,7 +31,7 @@ import {
   verifyManifestHandover,
   verifySlhCompactJws,
 } from "../lib/crypto.mjs";
-import { checkPinnedSiteKeys, parseDnsPins, resolveDnssecPins, verifySite } from "../lib/verify.mjs";
+import { checkPinnedSiteKeys, checkPinnedSiteKeysAt, parseDnsPins, resolveDnssecPins, verifySite } from "../lib/verify.mjs";
 import { nativeSlhTestKeys } from "./fixtures/native-slh.mjs";
 
 function genEd() {
@@ -129,6 +134,8 @@ test("resolveDnssecPins permits a split ONLY on manifest_pq pending handover ver
 
 test("verifyManifestHandover verifies planned rotation and standby recovery and rejects forged/expired/self-promoted handovers", async (t) => {
   if (!isNativeMlDsa65Supported()) return t.skip("Node build lacks native ML-DSA-65");
+  // Inside the window of the handovers below.
+  t.mock.timers.enable({ apis: ["Date"], now: 1798000030_000 });
   const slhFix = isNativeSlh128sSupported() ? nativeSlhTestKeys() : null;
 
   const ed = Array.from({ length: 5 }, genEd);
@@ -208,6 +215,11 @@ test("verifyManifestHandover verifies planned rotation and standby recovery and 
   const edByRole = { manifest: ed[0].jwk, online: ed[1].jwk, log: ed[2].jwk, assets: ed[3].jwk, challenge: ed[4].jwk };
   const pqByRole = { manifest: newPq, online: otherPq[0], log: otherPq[1], assets: otherPq[2] };
   assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: rotRes }).ok, true);
+  assert.equal(rotRes.open, true);
+  for (const open of [false, undefined, "yes"]) {
+    const { ok, detail } = checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: { ...rotRes, open } });
+    assert.deepEqual([ok, /window|ended on/.test(detail)], [false, open === false]);
+  }
   assert.equal(checkPinnedSiteKeys("handover.test", { v3: true, jwks, edByRole, pqByRole, knownSiteKeys: pinned, handover: null }).ok, false);
 
   // 2. Emergency standby recovery verifies
@@ -325,6 +337,8 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
   if (!isNativeMlDsa65Supported()) return t.skip("Node build lacks native ML-DSA-65");
   const slhFix = isNativeSlh128sSupported() ? nativeSlhTestKeys() : null;
 
+  // The handovers below are open from 1798000010 to 1798086410.
+  t.mock.timers.enable({ apis: ["Date"], now: 1798000030_000 });
   const host = "e2e-handover.test";
   const did = `did:web:${host}`;
   const ed = Array.from({ length: 5 }, genEd);
@@ -361,6 +375,7 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
     ggNext = null,
     includeStandbyPin = true,
     manifestStatus = 200,
+    authenticated = true,
   } = {}) => {
     const pqList = [activeManifestPq, ...otherPq];
     const jwks = {
@@ -440,7 +455,7 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
       ].map((d) => ({ name: `_candlefish-keys.${host}.`, type: 16, data: `"${d}"` })),
     });
     const fetchImpl = async (url) => {
-      if (url.includes("cloudflare-dns.com")) return Response.json(makeDns(cfDnsPq, cfNext));
+      if (url.includes("cloudflare-dns.com")) return Response.json({ ...makeDns(cfDnsPq, cfNext), AD: authenticated });
       if (url.includes("dns.google")) return Response.json(makeDns(ggDnsPq, ggNext));
       if (url.endsWith("/.well-known/jwks.json")) return Response.json(jwks);
       if (url.endsWith("/.well-known/did.json")) return Response.json(didDoc);
@@ -520,4 +535,110 @@ test("verifySite end-to-end wires handover across rotate, recover, split DNS, pr
   assert.equal(man500.ok, false);
   assert.equal(findCheck(man500, "Pinned keys built into")?.ok, true);
   assert.equal(findCheck(man500, "DNSSEC validation")?.ok, true);
+
+  // 8. A handover takes whoever is still with the old key to the new one until the last second of its window, and then nobody
+  const PINS = ["Pinned keys built into", "DNSSEC validation", "post-quantum pins"];
+  const ask = async (scenario, known) => {
+    const res = await verifySite(`https://${host}`, { fetchImpl: buildScenario(scenario).fetchImpl, knownSiteKeys: known, skipRekor: true });
+    assert.equal(findCheck(res, "signed key handover verifies")?.ok, true, "the statement itself is a good one on any day");
+    return { oks: PINS.map((name) => findCheck(res, name)?.ok), details: PINS.map((name) => findCheck(res, name)?.detail), handover: findCheck(res, "signed key handover verifies").detail };
+  };
+  const late = { cfDnsPq: oldPq.kid, ggDnsPq: oldPq.kid, cfNext: null }, moved = { cfDnsPq: newPq.kid, ggDnsPq: newPq.kid, cfNext: null };
+  const newer = { [host]: { ...pinnedWithStandby[host], ml_dsa_65: { ...pinnedWithStandby[host].ml_dsa_65, manifest: newPq.kid } } };
+  const OVER = new RegExp(`still names the key that was replaced \\(${oldPq.kid.slice(0, 12)}\\.\\.\\.\\), and the handover from it ended on 2026-12-24`);
+  for (const handoverPurpose of ["rotate", "recover"]) {
+    t.mock.timers.setTime(1798086410_000);
+    const last = await ask({ ...late, handoverPurpose }, pinnedWithStandby);
+    assert.deepEqual(last.oks, [true, true, true], `${handoverPurpose}: the last second`);
+    assert.match(last.handover, /, until 2026-12-24T04:26Z$/);
+    t.mock.timers.setTime(1798086411_000);
+    const after = await ask({ ...late, handoverPurpose }, pinnedWithStandby);
+    assert.deepEqual(after.oks, [false, true, false], `${handoverPurpose}: the second after it, with DNS and this tool on the old key`);
+    assert.match(after.details[0], OVER);
+    assert.match(after.details[0], /^This version .* Look for a newer version of this tool\.$/);
+    assert.match(after.details[2], OVER);
+    const split = await ask({ ...moved, cfDnsPq: oldPq.kid, handoverPurpose }, newer);
+    assert.deepEqual(split.oks.slice(0, 2), [true, false], `${handoverPurpose}: and with one resolver on it`);
+    assert.match(split.details[1], OVER);
+    // What is wrong for another reason keeps that reason: an answer that DNSSEC does not vouch for, and a key that nobody handed over to.
+    const why = async (scenario) => findCheck(await verifySite(`https://${host}`, { fetchImpl: buildScenario({ ...late, handoverPurpose, ...scenario }).fetchImpl, knownSiteKeys: newer, skipRekor: true }), "DNSSEC validation").detail;
+    assert.match(await why({ authenticated: false }), /^DNSSEC validation failed/);
+    assert.match(await why({ ggDnsPq: thirdPq.kid }), /^DNSSEC resolvers split on manifest_pq/);
+    const done = await ask({ ...moved, handoverPurpose }, newer);
+    assert.deepEqual(done.oks, [true, true, true], `${handoverPurpose}: whoever is with the new key needs no window`);
+    assert.match(done.handover, /, ended 2026-12-24T04:26Z$/);
+    assert.deepEqual((await ask({ ...moved, handoverPurpose }, pinnedWithStandby)).oks, [false, true, true], `${handoverPurpose}: DNS on the new key does not stand in for a newer version`);
+  }
+
+  // 9. check-cert and solve ask no resolver, and go by the same handover
+  const keysAt = async (scenario, known, change = (site) => site) => {
+    const { fetchImpl } = buildScenario(scenario);
+    const json = async (path) => (await fetchImpl(`https://${host}${path}`)).json();
+    return checkPinnedSiteKeysAt(`https://${host}`, { ...change({ jwks: await json("/.well-known/jwks.json"), facts: await json("/facts.json"), manifest: await json("/manifest.json") }), knownSiteKeys: known });
+  };
+  t.mock.timers.setTime(1798086410_000);
+  assert.equal((await keysAt({}, pinnedBase)).ok, true);
+  assert.equal((await keysAt({ handoverPurpose: "recover" }, pinnedWithStandby)).ok, true);
+  assert.equal((await keysAt({ handoverPurpose: "recover" }, pinnedBase)).ok, false, "a recovery needs the standby key that is built in");
+  assert.equal((await keysAt({ tamperHandover: true }, pinnedBase)).ok, false);
+  assert.equal((await keysAt({ handoverPurpose: null }, pinnedBase)).ok, false);
+  for (const manifest of [null, "no", { handover: null }]) assert.equal((await keysAt({}, pinnedBase, (site) => ({ ...site, manifest }))).ok, false, "without a manifest the keys have to be the ones that are built in");
+  assert.equal((await keysAt({}, {})).known, false);
+  // The handover is a good one, but not for whoever has changed another key with it. Then it is not the window that is at fault, on either day.
+  const swapped = (site) => {
+    const other = otherPq[0].kid, key = thirdPq.jwk;
+    return { ...site, jwks: { ...site.jwks, pq_keys: site.jwks.pq_keys.map((jwk) => (jwk.kid === other ? key : jwk)) }, facts: JSON.parse(JSON.stringify(site.facts).replaceAll(other, key.kid)) };
+  };
+  const notOurs = /^These are not the keys this version knows\./;
+  assert.match((await keysAt({}, pinnedBase, swapped)).detail, notOurs);
+  // And a manifest key that cannot be read is a no, in words.
+  const unread = await keysAt({}, pinnedBase, (site) => ({ ...site, jwks: { ...site.jwks, keys: site.jwks.keys.map((jwk) => (jwk.kid === ed[0].kid ? { ...jwk, x: "AA" } : jwk)) } }));
+  assert.deepEqual([unread.ok, notOurs.test(unread.detail)], [false, true]);
+  t.mock.timers.setTime(1798086411_000);
+  assert.match((await keysAt({}, pinnedBase)).detail, OVER);
+  assert.match((await keysAt({}, pinnedBase, swapped)).detail, notOurs);
+  assert.equal((await keysAt({}, newer)).ok, true);
+
+  // 10. The commands themselves, in a version that is built with these keys
+  const folder = mkdtempSync(join(tmpdir(), "candlefish-sounding-"));
+  const preload = `data:text/javascript,${encodeURIComponent(`
+    import { readFileSync } from "node:fs";
+    import { registerHooks } from "node:module";
+    const { known, site, now } = JSON.parse(readFileSync(process.env.SITE_FILE, "utf8"));
+    registerHooks({ load(url, context, next) {
+      const loaded = next(url, context), own = "export const KNOWN_SITE_KEYS = Object.freeze({";
+      if (!url.endsWith("/lib/verify.mjs")) return loaded;
+      const text = String(loaded.source);
+      if (text.split(own).length !== 2) throw new Error("the built-in keys are not where they were");
+      return { ...loaded, source: text.replace(own, () => own + "..." + JSON.stringify(known) + ",") };
+    } });
+    Date.now = () => now * 1000;
+    globalThis.fetch = async (url) => { const { pathname } = new URL(url); return Object.hasOwn(site, pathname) ? Response.json(site[pathname]) : new Response("none", { status: 404 }); };
+  `)}`;
+  const command = async (args, { scenario = {}, known, now = 1798000030, paths = ["/.well-known/jwks.json", "/facts.json", "/manifest.json"] }) => {
+    const { fetchImpl } = buildScenario(scenario), site = {};
+    for (const path of paths) site[path] = await (await fetchImpl(`https://${host}${path}`)).json();
+    writeFileSync(join(folder, "site.json"), JSON.stringify({ known, site, now }));
+    const cli = fileURLToPath(new URL("../bin/candlefish-sounding.mjs", import.meta.url));
+    const { status, stderr } = spawnSync(process.execPath, ["--import", preload, cli, ...args, `https://${host}`], { encoding: "utf8", env: { ...process.env, SITE_FILE: join(folder, "site.json") } });
+    assert.equal(status, 1);
+    return stderr;
+  };
+  try {
+    // Past the keys, a certificate that is none and a site without /mcp are what stops them.
+    for (const [args, beyond] of [[["check-cert", "a.b.c"], /^Invalid cf-sig-v3 certificate/], [["solve"], /^HTTP 404 from https:\/\/e2e-handover\.test\/mcp/]]) {
+      assert.match(await command(args, { known: pinnedBase }), beyond, `${args[0]}: an open handover takes it from the key it is built with to the new one`);
+      assert.match(await command(args, { known: pinnedWithStandby, scenario: { handoverPurpose: "recover" } }), beyond);
+      assert.match(await command(args, { known: pinnedBase, scenario: { handoverPurpose: "recover" } }), notOurs);
+      assert.match(await command(args, { known: pinnedBase, scenario: { handoverPurpose: null } }), notOurs);
+      assert.match(await command(args, { known: pinnedBase, now: 1798086411 }), OVER);
+      assert.match(await command(args, { known: newer, now: 1798086411 }), beyond);
+    }
+    const bare = ["/.well-known/jwks.json", "/facts.json"];
+    assert.match(await command(["check-cert", "a.b.c"], { known: newer, paths: bare }), /^Invalid cf-sig-v3 certificate/, "a certificate needs no manifest");
+    assert.match(await command(["check-cert", "a.b.c"], { known: pinnedBase, paths: bare }), notOurs);
+    assert.match(await command(["solve"], { known: newer, paths: bare }), /^HTTP 404 from https:\/\/e2e-handover\.test\/manifest\.json/);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
