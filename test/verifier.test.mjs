@@ -1934,6 +1934,9 @@ test("built-in 10 key IDs for candlefish.ai reject live key swaps (even with mat
   assert.equal(allKids.length, 10);
   assert.equal(new Set(allKids).size, 10);
   for (const kid of allKids) assert.match(kid, /^[A-Za-z0-9_-]{43}$/);
+  // The spare key is known too, and is none of the ten.
+  assert.match(cf.ml_dsa_65_standby, /^[A-Za-z0-9_-]{43}$/);
+  assert.ok(!allKids.includes(cf.ml_dsa_65_standby));
 
   // 2. Full Cloudflare account takeover simulation on https://candlefish.ai:
   //    fresh attacker keys across JWKS, DID, facts, both DNSSEC DoH resolvers, manifest, release, assets, anchor, and log.
